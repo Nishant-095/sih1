@@ -1,11 +1,13 @@
 import hashlib
 import json
 import math
+import tempfile
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone as dt_timezone
 from decimal import Decimal
 from unittest.mock import patch
 from django.contrib.auth import get_user_model
-from django.test import TestCase, Client
+from django.test import TestCase, Client, override_settings
 from django.utils import timezone
 from desk.models import Source, Route, Run, Task, Attempt, Quote, Schedule, Basket, BasketWeight, Benchmark, ApiKey, Audit
 from desk.services.catalog import bootstrap
@@ -20,7 +22,7 @@ class PanelCase(TestCase):
     def setUp(self):
         bootstrap()
         self.admin = get_user_model().objects.create_user('admin', password='A-strong-test-password-902', is_staff=True)
-        Source.objects.filter(kind='airline').update(policy_status='reviewed', live_enabled=True)
+        Source.objects.filter(kind='airline').update(live_enabled=True)
         self.plan = {'sources': ['airindia', 'spicejet'], 'routes': ['DEL-BOM'], 'windows': [1,7,15,30,45], 'browser_mode': 'headless'}
 
     def run_plan(self, **changes):
@@ -58,13 +60,14 @@ class PlanningTests(PanelCase):
             with self.subTest(changes=changes),self.assertRaises((ValueError,OverflowError)):
                 validate_plan({**self.plan,**changes})
 
-    def test_source_policy_and_denial_block_new_run(self):
+    def test_no_manual_review_and_one_source_denial_does_not_block_other_sources(self):
         Source.objects.filter(pk='airindia').update(policy_status='unreviewed')
-        with self.assertRaisesMessage(ValueError,'Review source'):
+        self.assertEqual(self.run_plan().tasks.count(),10)
+        Source.objects.filter(pk='airindia').update(live_enabled=False)
+        with self.assertRaisesMessage(ValueError,'disabled'):
             self.run_plan()
-        Source.objects.filter(pk='airindia').update(policy_status='reviewed',paused_reason='RATE_LIMITED')
-        with self.assertRaisesMessage(ValueError,'paused'):
-            self.run_plan()
+        Source.objects.filter(pk='airindia').update(live_enabled=True,paused_reason='RATE_LIMITED')
+        self.assertEqual(self.run_plan().tasks.count(),10)
 
     def test_recheck_preserves_original_exact_dates(self):
         run=self.run_plan();run.status='partial';run.save()
@@ -123,6 +126,22 @@ class ExecutionTests(PanelCase):
         self.assertEqual(task.status,'ok')
         self.assertEqual(task.quotes.get().udf,Decimal('200'))
         self.assertEqual(task.quotes.get().base_fare,Decimal('800'))
+
+    def test_live_ingestion_uses_original_verified_result_instead_of_summary_fares(self):
+        run=self.run_plan(sources=['express'],windows=[7])
+        task=run.tasks.select_related('route','source','run').get()
+        with tempfile.TemporaryDirectory() as directory,override_settings(STATE_DIR=Path(directory)):
+            at=timezone.now().isoformat()
+            query={'origin':'DEL','destination':'BOM','travelDate':str(task.travel_date)}
+            fare={**query,'flight':'IX1235','brand':'LT','price':{'currency':'INR',
+                'base':800,'includedTaxesAndFees':200,'displayedTotal':1000}}
+            (Path(directory)/'result.json').write_text(json.dumps({'status':'ok','query':query,
+                'collectedAt':at,'fares':[fare]}))
+            summary={'flight':fare['flight'],'price':fare['price']}
+            finish_task(task,{'status':'ok','evidenceVerified':True,'runRoot':directory,'fares':[summary]},run)
+        self.assertEqual(task.status,'ok',task.cause_detail)
+        self.assertEqual(task.quotes.get().raw['brand'],'LT')
+        self.assertEqual(task.quotes.get().source_id,'express')
 
 
 class SchedulingTests(PanelCase):
@@ -269,21 +288,26 @@ class AccessTests(PanelCase):
     def test_all_page_shells_render_and_invalid_section_is_404(self):
         get_user_model().objects.create_superuser('owner',password='A-valid-password')
         self.client.force_login(self.admin)
-        for section in ['overview','collectors','runs','scheduler','quotes','quality','index','heatmap','elasticity','backtest','sources','basket','api','diagnostics','audit']:
+        for section in ['overview','collectors','runs','scheduler','quotes','quality','index','heatmap','elasticity','backtest','basket','api','diagnostics','audit']:
             url='/' if section=='overview' else f'/workspace/{section}/'
             with self.subTest(section=section):
                 response=self.client.get(url)
                 self.assertEqual(response.status_code,200)
                 self.assertContains(response,'AIRFARE OBSERVATORY')
+                self.assertNotContains(response,'Source governance')
+        self.assertRedirects(self.client.get('/workspace/sources/'),'/workspace/collectors/')
         self.assertEqual(self.client.get('/workspace/missing/').status_code,404)
 
-    @patch('desk.views.inspect_robots', return_value={'allowed': True, 'crawl_delay': 30})
-    def test_source_review_requires_real_admin_record(self, robots):
+    def test_collector_controls_work_without_a_review_form(self):
         self.client.force_login(self.admin)
-        response=self.client.post('/api/v1/sources/akasa/',{'reviewed':True},content_type='application/json')
-        self.assertEqual(response.status_code,400)
-        response=self.client.post('/api/v1/sources/akasa/',{'reviewed':True,'terms_url':'https://www.akasaair.com/terms',
-            'policy_note':'Reviewed source terms and permitted research use.','live_enabled':True},content_type='application/json')
+        response=self.client.post('/api/v1/sources/akasa/',{'live_enabled':False,'min_interval':30},content_type='application/json')
         self.assertEqual(response.status_code,200,response.content)
-        self.assertEqual(Source.objects.get(pk='akasa').min_interval,30)
-        self.assertTrue(Audit.objects.filter(action='source.reviewed').exists())
+        self.assertFalse(Source.objects.get(pk='akasa').live_enabled)
+        Source.objects.filter(pk='akasa').update(paused_reason='RATE_LIMITED')
+        response=self.client.post('/api/v1/sources/akasa/',{'resume':True,'live_enabled':True},content_type='application/json')
+        self.assertEqual(response.status_code,200,response.content)
+        source=Source.objects.get(pk='akasa')
+        self.assertEqual(source.min_interval,30)
+        self.assertTrue(source.live_enabled);self.assertEqual(source.paused_reason,'')
+        self.assertEqual(source.policy_status,'unreviewed');self.assertIsNone(source.reviewed_at)
+        self.assertTrue(Audit.objects.filter(action='collector.updated').exists())

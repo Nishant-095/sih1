@@ -21,7 +21,7 @@ reference; it is not represented as completed by this software delivery.
   Chrome and supported background display; independent source evidence checks.
 - Durable run/task/attempt/event storage; live per-worker progress; stop and
   restart recovery; bounded, delayed automatic transient rechecks; denial circuit
-  breakers that require an operator to review access.
+  breakers with explicit collector pause/resume controls.
 - Admin authentication, audit trail, configurable schedules/time zones/windows,
   route baskets/weight provenance and source compliance configuration.
 - Normalized deduplicated verified fares, original component detail, no invented
@@ -29,7 +29,7 @@ reference; it is not represented as completed by this software delivery.
 - Daily/weekly/monthly weighted APIx with explicit base period, comparable cells,
   coverage and missing data policy; trends, heatmap and lead-time analysis.
 - Versioned read API, documented authenticated access and CSV export.
-- First-party robots inspection, operator source review, official benchmark
+- Optional first-party robots diagnostics, official benchmark
   import and clearly disabled OTA extension slots for the later phase.
 - Automated tests and UI checks at desktop/mobile widths; diagnostic test runner.
 - Backtest audit, daily history calendar, official comparison workflow and
@@ -44,8 +44,9 @@ reference; it is not represented as completed by this software delivery.
 README files; checked upstream overview through the GitHub connector. Local
 repository initially clean on main at 33aa343. Existing collectors remain intact.
 User selected public data and configurable weights rather than supplying PSD.
-The upstream and local five collector READMEs matched. Collector source files
-were not edited for this integration. The central bridge calls existing job
+The upstream and local five collector READMEs initially matched. The central
+integration preserves collector modules. A later live test required a focused
+Express cookie-dialog fix; no collector architecture was replaced. The central bridge calls existing job
 managers, shared browser admission, pacing and independent saved-evidence checks.
 
 Verified imports retain **3,544 observations**: Air India 2,275, Express 476,
@@ -82,12 +83,13 @@ workflow is included, but no remote workflow result is claimed for this branch.
 The local server and central worker are available at `http://127.0.0.1:8000/`.
 The user creates their own administrator through first-time setup; temporary
 visual-review authentication is isolated from that database. No default password
-or scheduled live collection was installed. Source access starts unreviewed and
-live adapters stay disabled until permitted usage is recorded in the panel.
+or scheduled live collection was installed. The later user request removed the manual review gate and enabled the five
+airline collectors. Pause/resume and launch pacing are controlled directly from
+each collector page; existing source metadata is retained for compatibility.
 
-No new successful live search through the central panel is claimed. Existing
-verified artifact imports establish historical data, not a future live success
-rate. Airline availability, browser installation and source access still affect
+Historical artifact imports establish past observations, not a future live
+success rate. A bounded native-headless live batch was started after removing
+the gate; its outcomes are retained in Run history. Airline availability, browser installation and source access still affect
 new runs. Denials are retained and pause the affected source.
 
 OTA adapters are deferred. Thirty daily collection dates and a matching official
@@ -98,3 +100,41 @@ history does not justify silently lowering the coverage gate to publish APIx.
 
 The local prototype uses one orchestration worker. Multi-host deployment needs a
 server database and distributed task ownership, plus production HTTPS/WSGI setup.
+
+## Follow-up · direct collector controls
+
+The user requested removal of Source governance and the manual start gate. The
+sidebar entry and review form were removed, old bookmarks redirect to Collection
+network, and pause/resume/pacing controls now sit on each airline's page. Plan
+creation, worker launch and bounded rechecks no longer depend on a review field
+or a central robots preflight. Optional `inspect_sources` diagnostics remain
+available independently. Actual collector denials still produce blocked tasks.
+
+All 55 central tests passed after the change. The browser review passed across
+14 sections, including the old-URL redirect, collector settings without terms
+fields, the composer and mobile navigation/table checks.
+
+A five-airline native-headless live batch was started for DEL–BOM on 20 November
+2026. Air India independently verified 22 fares. The live run exposed missing
+IndiGo Playwright dependencies (installed from its unchanged lockfile), plus an
+Express cookie overlay whose buttons had changed. Express now dismisses it via
+its ordinary Reject All/Accept All controls; all 41 Express tests passed,
+including a real native-headless consent-dialog regression. Focused follow-up
+runs retain the initial failures and verify the repairs without rewriting history.
+Detailed current outcomes are in Run history; enabling a collector does not
+claim every airline accepts every headless request.
+
+The Express live retry independently verified 17 fares. Its flattened job summary
+omitted route fields, exposing a central ingestion bug: live ingestion now reads
+the exact original verified result (including query and collection timestamp),
+not that display summary. A regression covers the distinction. The 17 saved
+fares were reverified and recovered in a separate evidence-recovery run without
+another airline request; original failed attempts remain intact.
+
+Live observations from this check: Air India 22 and Express 17, both with an
+observed native `--headless` process argument. IndiGo now launches but returned
+EMPTY_RESULTS; Akasa exhausted two network-failure attempts; SpiceJet returned
+ACCESS_DENIED. These are recorded as failures, not successful collections.
+One automatically paused airline no longer prevents the other selected airlines
+from starting: its own task is blocked before browser launch. The central worker
+and server remain online for new collections.

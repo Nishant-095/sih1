@@ -15,7 +15,7 @@ class BasketAdmin(admin.ModelAdmin):
 
 @admin.register(Source)
 class SourceAdmin(admin.ModelAdmin):
-    list_display = ['name', 'kind', 'enabled', 'live_enabled', 'policy_status', 'paused_reason']
+    list_display = ['name', 'kind', 'enabled', 'live_enabled', 'paused_reason']
     readonly_fields = ['adapter', 'modes', 'last_started_at', 'last_finished_at']
 
 

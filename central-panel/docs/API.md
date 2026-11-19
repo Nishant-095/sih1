@@ -23,7 +23,7 @@ Keys cannot change schedules, runs, sources or baskets.
 | `POST runs/{uuid}/retry/` | New run containing only eligible exact-date tasks |
 | `GET/POST schedules/` | List or create schedules (admin) |
 | `POST schedules/{id}/` | Enable/pause a schedule |
-| `POST sources/{slug}/` | Review access, configure interval, enable or resume |
+| `POST sources/{slug}/` | Configure interval, pause, enable or resume a collector |
 | `POST sources/{slug}/policy/` | Inspect first-party robots rules and record the result (admin) |
 | `GET/POST basket/` | Read active basket or create a new version (admin) |
 | `GET/POST diagnostics/` | Inspect or queue allowlisted collector tests (admin) |

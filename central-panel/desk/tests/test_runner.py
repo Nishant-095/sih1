@@ -28,11 +28,9 @@ class ProtocolProcess:
 class RunnerTests(TransactionTestCase):
     def setUp(self):
         bootstrap()
-        Source.objects.filter(pk='airindia').update(live_enabled=True, policy_status='reviewed')
         self.run = create_run({'sources':['airindia'],'routes':['DEL-BOM'],'windows':[7]})
 
-    @patch('desk.services.execution.inspect_robots', return_value={'allowed':True})
-    def test_worker_handoff_normalizes_verified_protocol_and_finishes_run(self, policy):
+    def test_unreviewed_worker_handoff_normalizes_verified_protocol_and_finishes_run(self):
         t=self.run.tasks.first()
         tasks=[{'origin':'DEL','destination':'BOM','travelDate':str(t.travel_date)}]
         with patch('desk.services.execution.subprocess.Popen', return_value=ProtocolProcess(tasks)):
@@ -44,28 +42,34 @@ class RunnerTests(TransactionTestCase):
         self.assertTrue(t.evidence_verified)
         self.assertFalse(run_collection(self.run,'another-worker'))
 
-    @patch('desk.services.execution.inspect_robots', return_value={'allowed':False,'status':200,'reason':'Disallowed path'})
-    def test_robots_denial_stops_before_browser_process(self, policy):
+    def test_paused_collector_stops_before_browser_process(self):
+        Source.objects.filter(pk='airindia').update(paused_reason='RATE_LIMITED')
+        self.run=create_run({'sources':['airindia'],'routes':['DEL-BOM'],'windows':[7]})
         with patch('desk.services.execution.subprocess.Popen') as child:
             run_collection(self.run,'test-worker')
             child.assert_not_called()
         self.run.refresh_from_db()
         self.assertEqual(self.run.status,'blocked')
-        self.assertEqual(Source.objects.get(pk='airindia').paused_reason,'SOURCE_POLICY_DENIED')
+        self.assertEqual(Source.objects.get(pk='airindia').paused_reason,'RATE_LIMITED')
 
     def test_stop_request_never_launches_queued_source(self):
         self.run.stop_requested=True;self.run.save()
-        with patch('desk.services.execution.subprocess.Popen') as child, patch('desk.services.execution.inspect_robots') as policy:
+        with patch('desk.services.execution.subprocess.Popen') as child:
             process_source(self.run.pk,'airindia',list(self.run.tasks.values_list('pk',flat=True)))
-            child.assert_not_called();policy.assert_not_called()
+            child.assert_not_called()
         self.assertEqual(self.run.tasks.get().status,'cancelled')
 
-    @patch('desk.services.execution.inspect_robots', return_value={'allowed':False,'status':None,'reason':'Timed out'})
-    def test_unavailable_policy_is_a_bounded_recheck_not_a_claimed_denial(self, policy):
-        with patch('desk.services.execution.subprocess.Popen') as child:
-            run_collection(self.run,'test-worker')
-            child.assert_not_called()
+    def test_real_collector_denial_pauses_without_automatic_recheck(self):
         task=self.run.tasks.get()
-        self.assertEqual(task.status,'retry_wait')
-        self.assertEqual(task.cause_code,'SOURCE_POLICY_UNAVAILABLE')
-        self.assertEqual(Source.objects.get(pk='airindia').paused_reason,'')
+        process=ProtocolProcess([])
+        process.stdout=io.StringIO(json.dumps({'type':'snapshot','status':'blocked','tasks':[{
+            'origin':'DEL','destination':'BOM','travelDate':str(task.travel_date),'status':'blocked',
+            'cause':{'code':'ACCESS_DENIED','detail':'Airline returned HTTP 403'}}]})+'\n')
+        with patch('desk.services.execution.subprocess.Popen',return_value=process) as child:
+            run_collection(self.run,'test-worker')
+            child.assert_called_once()
+        task.refresh_from_db()
+        self.assertEqual(task.status,'blocked')
+        self.assertEqual(task.cause_code,'ACCESS_DENIED')
+        self.assertEqual(Source.objects.get(pk='airindia').paused_reason,'ACCESS_DENIED')
+        self.assertIsNone(task.next_retry_at)

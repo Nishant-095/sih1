@@ -17,7 +17,6 @@ from django.utils.dateparse import parse_datetime
 from desk.models import Run, Task, Attempt, Event, Source, Schedule, WorkerHeartbeat, Diagnostic, Quote
 from .planning import DENIAL, TRANSIENT, create_run, next_occurrence
 from .normalization import ingest_verified, clean_outliers
-from .policy import inspect_robots
 from .evidence import runtime_evidence
 
 
@@ -75,20 +74,26 @@ def finish_task(task, item, run):
     if task.status == 'ok':
         try:
             at = item.get('collectedAt')
-            if not at and task.evidence_path:
+            fares = item.get('fares')
+            if task.evidence_path:
                 base = Path(task.evidence_path).resolve()
                 allowed = [settings.STATE_DIR, settings.REPO_ROOT / task.source.adapter]
                 if not any(base.is_relative_to(p.resolve()) for p in allowed):
                     raise ValueError('Collector evidence path is outside its allowed directory.')
-                filename = base / f'01-{task.route.origin}-{task.route.destination}-{task.travel_date}' / 'result.json'
+                filename = base / 'result.json'
+                if not filename.is_file():
+                    filename = base / f'01-{task.route.origin}-{task.route.destination}-{task.travel_date}' / 'result.json'
                 result = json.loads(filename.read_text())
                 if any(result.get('query', {}).get(k) != v for k, v in {'origin': task.route.origin, 'destination': task.route.destination, 'travelDate': str(task.travel_date)}.items()):
                     raise ValueError('Saved result query differs from the task.')
                 at = result.get('collectedAt') or result.get('finishedAt')
-            if not item.get('fares'):
+                if result.get('status') != 'ok':
+                    raise ValueError('The saved result is not a successful fare collection.')
+                fares = result.get('fares')
+            if not fares:
                 raise ValueError('A successful search must contain verified fares.')
             task.save()
-            ingest_verified(task, item['fares'], at)
+            ingest_verified(task, fares, at)
         except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:
             task.status = 'failed'; task.evidence_verified = False
             task.cause_code = 'NORMALIZATION_FAILED'; task.cause_detail = str(error)
@@ -102,7 +107,7 @@ def finish_task(task, item, run):
     if (task.status in {'failed', 'interrupted'} and task.cause_code in TRANSIENT and run.auto_retry
             and task.attempt_count < run.max_attempts and task.travel_date > timezone.localdate()
             and not current_source.paused_reason and current_source.live_enabled
-            and current_source.policy_status == 'reviewed' and not run.stop_requested):
+            and not run.stop_requested):
         task.status = 'retry_wait'
         task.next_retry_at = timezone.now() + timedelta(seconds=run.retry_delay * (2 ** (task.attempt_count - 1)))
     task.save()
@@ -121,23 +126,11 @@ def process_source(run_id, source_slug, task_ids):
     if run.stop_requested:
         Task.objects.filter(pk__in=task_ids).update(status='cancelled', cause_code='USER_CANCELLED', finished_at=timezone.now())
         return
-    if source.paused_reason or not source.live_enabled or source.policy_status != 'reviewed':
+    if source.paused_reason or not source.live_enabled:
         for task in tasks:
-            task.status = 'blocked'; task.cause_code = source.paused_reason or 'SOURCE_POLICY_REQUIRED'
-            task.cause_detail = 'Source access must be reviewed before collection.'; task.finished_at = timezone.now(); task.save()
+            task.status = 'blocked'; task.cause_code = source.paused_reason or 'COLLECTOR_DISABLED'
+            task.cause_detail = 'The collector is paused or disabled.'; task.finished_at = timezone.now(); task.save()
         return
-    policy = inspect_robots(source)
-    Source.objects.filter(pk=source_slug).update(robots_report=policy, robots_checked_at=timezone.now())
-    if not policy.get('allowed'):
-        denied = policy.get('status') in {200, 401, 403, 429}
-        if denied:
-            Source.objects.filter(pk=source_slug).update(paused_reason='SOURCE_POLICY_DENIED', paused_at=timezone.now())
-        for task in tasks:
-            finish_task(task, {'status': 'blocked' if denied else 'failed', 'stage': 'source_policy_check',
-                'cause': {'code': 'SOURCE_POLICY_DENIED' if denied else 'SOURCE_POLICY_UNAVAILABLE',
-                'detail': policy.get('reason', 'Source robots inspection did not complete.')}}, run)
-        return
-    source.min_interval = max(source.min_interval, policy.get('crawl_delay') or 20)
     if any(t.travel_date <= timezone.localdate() for t in tasks):
         for task in tasks:
             if task.travel_date <= timezone.localdate():

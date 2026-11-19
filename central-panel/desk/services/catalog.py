@@ -22,7 +22,7 @@ WINDOWS = [1, 7, 15, 30, 45]
 @transaction.atomic
 def bootstrap():
     for slug, name, adapter, homepage in SOURCES:
-        Source.objects.get_or_create(slug=slug, defaults={'name': name, 'adapter': adapter,
+        Source.objects.get_or_create(slug=slug, defaults={'name': name, 'adapter': adapter, 'live_enabled': True,
             'homepage': homepage, 'robots_url': homepage.rstrip('/') + '/robots.txt',
             'modes': ['headless', 'headed', 'background'] if slug == 'spicejet' else ['headless', 'headed']})
     for slug, name, homepage in OTAS:

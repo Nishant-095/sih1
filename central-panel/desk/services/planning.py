@@ -9,7 +9,7 @@ from .catalog import CITIES, WINDOWS
 DENIAL = {'ACCESS_DENIED', 'CAPTCHA', 'RATE_LIMITED', 'SESSION_EXPIRED', 'SESSION_INVALID',
     'VERIFICATION_SERVICE_UNAVAILABLE'}
 TRANSIENT = {'SITE_NETWORK_FAILURE', 'SITE_UNAVAILABLE', 'LOADING_TIMEOUT', 'RESULTS_TIMEOUT',
-    'NAVIGATION_TIMEOUT', 'BROWSER_START_FAILED', 'WORKER_ERROR', 'WORKER_LAUNCH_FAILED', 'SERVER_INTERRUPTED', 'SOURCE_POLICY_UNAVAILABLE'}
+    'NAVIGATION_TIMEOUT', 'BROWSER_START_FAILED', 'WORKER_ERROR', 'WORKER_LAUNCH_FAILED', 'SERVER_INTERRUPTED'}
 TERMINAL_TASK = {'ok', 'empty', 'failed', 'blocked', 'skipped', 'interrupted', 'cancelled'}
 
 
@@ -27,7 +27,7 @@ def integer(value, name, low, high):
     return result
 
 
-def validate_plan(data, *, check_policy=True):
+def validate_plan(data):
     if not isinstance(data.get('sources'), list) or not all(isinstance(s, str) for s in data['sources']):
         raise ValueError('Sources must be a list of registered source identifiers.')
     slugs = list(dict.fromkeys(data.get('sources', [])))
@@ -42,10 +42,8 @@ def validate_plan(data, *, check_policy=True):
     for source in sources:
         if not source.adapter or mode not in source.modes:
             raise ValueError(f'{source.name} does not have a live adapter for this mode.')
-        if check_policy and (not source.live_enabled or source.policy_status != 'reviewed'):
-            raise ValueError(f'Review source access and enable {source.name} in Source governance first.')
-        if check_policy and source.paused_reason:
-            raise ValueError(f'{source.name} is paused after {source.paused_reason}. Review access before resuming.')
+        if not source.live_enabled:
+            raise ValueError(f'{source.name} is disabled. Enable it on its collector page.')
     raw_routes = data.get('routes', [])
     if isinstance(raw_routes, str):
         raw_routes = re.split(r'[,\s]+', raw_routes.strip())
@@ -100,10 +98,9 @@ def retry_run(source_run, actor=None, task_id=None):
         tasks = tasks.filter(id=task_id)
     today = timezone.localdate()
     selected = [t for t in tasks if t.travel_date > today and t.cause_code not in DENIAL
-        and t.cause_code in TRANSIENT and not t.source.paused_reason and t.source.live_enabled
-        and t.source.policy_status == 'reviewed']
+        and t.cause_code in TRANSIENT and not t.source.paused_reason and t.source.live_enabled]
     if not selected:
-        raise ValueError('No eligible transient failures with future travel dates. Access blocks require a source review.')
+        raise ValueError('No eligible transient failures with future travel dates. Paused collectors can be resumed on their collector pages.')
     run = Run.objects.create(name=f'Recheck · {source_run.name}'[:140], plan=source_run.plan,
         retry_of=source_run, created_by=actor, browser_mode=source_run.browser_mode,
         concurrency=source_run.concurrency, auto_retry=source_run.auto_retry,

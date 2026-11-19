@@ -19,7 +19,7 @@ class Source(models.Model):
     robots_url = models.URLField(blank=True)
     terms_url = models.URLField(blank=True)
     policy_note = models.TextField(blank=True)
-    robots_report = models.JSONField(default=dict)
+    robots_report = models.JSONField(default=dict, blank=True)
     robots_checked_at = models.DateTimeField(null=True, blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
     paused_reason = models.CharField(max_length=80, blank=True)

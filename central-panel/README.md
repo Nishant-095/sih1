@@ -39,22 +39,22 @@ terminal. Credentials stay in the environment, never in the collection form.
 
 ## Operation
 
-1. **Source governance:** inspect source robots directives and terms; record a
-   review and permitted usage, then enable the relevant live adapter. The panel
-   does not turn a review into permission or override source denials.
-2. **New collection:** choose sources, airport pairs, booking windows, explicit
+1. **New collection:** choose sources, airport pairs, booking windows, explicit
    Chrome mode, per-source concurrency, and recheck policy. The default windows
    match the problem statement: T+1, +7, +15, +30 and +45. Custom windows up to
    330 days are supported through exact-date adapter plans.
-3. **Collectors / Run history:** follow actual agent stages and exact query dates.
-   Failed searches retain their cause and evidence verification report.
-4. **Scheduler:** choose daily time, IANA time zone, weekdays or fixed interval.
+2. **Collectors / Run history:** follow actual agent stages and exact query dates.
+   Failed searches retain their cause and evidence verification report. Pause,
+   resume and pacing controls live on each airline’s collector page. No separate
+   source-governance page or manual review form is required. An automatically
+   paused airline is recorded as blocked while other selected collectors run.
+3. **Scheduler:** choose daily time, IANA time zone, weekdays or fixed interval.
    Overlap is skipped; exact travel dates are assigned from the India day at
    occurrence creation. Missed occurrences are coalesced rather than replayed.
-5. **Basket & weights:** save a version with explicit base dates, routes, positive
+4. **Basket & weights:** save a version with explicit base dates, routes, positive
    relative weights, window set and minimum weighted coverage. The bootstrap's
    equal weights are labelled as prototype assumptions, never official DGCA/PSD.
-6. **Tests & diagnostics:** queue an original collector's regression suite.
+5. **Tests & diagnostics:** queue an original collector's regression suite.
    Diagnostic execution removes desktop display variables.
 
 All central mutations require a signed-in staff administrator and CSRF token.
@@ -79,7 +79,7 @@ Read-only observers can inspect data. Django administration is available at
 - CAPTCHA, 401/403, rate limiting, expired/invalid sessions and verification
   service denial pause the affected source. There is no IP rotation, browser
   profile clearing or challenge circumvention in the central panel. An operator
-  must record an access check before resuming.
+  can resume the collector explicitly from its page.
 - Saved dates are never recalculated for a retry. Past travel dates cannot retry.
 
 ## Historical evidence and references

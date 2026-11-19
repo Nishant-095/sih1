@@ -26,7 +26,6 @@
       <a href="/workspace/quotes/" data-nav="quotes"><span>▤</span> Fare observations</a>
       <a href="/workspace/quality/" data-nav="quality"><span>◇</span> Data quality</a>
       <div class="nav-label">CONTROL</div>
-      <a href="/workspace/sources/" data-nav="sources"><span>⊞</span> Source governance</a>
       <a href="/workspace/basket/" data-nav="basket"><span>⚖</span> Basket & weights</a>
       <a href="/workspace/diagnostics/" data-nav="diagnostics"><span>⌘</span> Tests & diagnostics</a>
       <a href="/workspace/api/" data-nav="api"><span>↔</span> API access</a>
@@ -44,7 +43,7 @@
   <div class="drawer-head"><div><div class="eyebrow" id="composer-kicker">COLLECTION CONTROL</div><h2 id="composer-title">Start a collection</h2></div><button type="button" class="icon-button close-dialog" aria-label="Close">×</button></div>
   <div class="drawer-body">
     <label>Collection name<input name="name" value="Domestic fare collection" maxlength="140" required></label>
-    <fieldset><legend>01 / Sources</legend><p class="muted">Choose independent collectors. Access review must be complete.</p><div id="source-options" class="choice-grid"></div></fieldset>
+    <fieldset><legend>01 / Airlines</legend><p class="muted">Choose the collectors to run.</p><div id="source-options" class="choice-grid"></div></fieldset>
     <fieldset><legend>02 / Route basket</legend><div id="route-options" class="choice-grid routes"></div><label class="mt">Custom airport pairs<textarea name="custom_routes" rows="2" placeholder="DEL-PNQ, HYD-BOM"></textarea></label></fieldset>
     <fieldset><legend>03 / Advance purchase</legend><div class="window-options"><label class="choice"><input type="checkbox" name="windows" value="1" checked>T+1</label><label class="choice"><input type="checkbox" name="windows" value="7" checked>T+7</label><label class="choice"><input type="checkbox" name="windows" value="15" checked>T+15</label><label class="choice"><input type="checkbox" name="windows" value="30" checked>T+30</label><label class="choice"><input type="checkbox" name="windows" value="45" checked>T+45</label></div><label class="mt">Additional window in days<input name="custom_window" type="number" min="1" max="330" placeholder="Optional, e.g. 9"></label></fieldset>
     <fieldset><legend>04 / Browser & workers</legend><div class="form-row"><label>Browser mode<select name="browser_mode"><option value="headless">Native headless Chrome</option><option value="headed">Visible Chrome</option><option value="background">Background display · SpiceJet</option></select></label><label>Workers per source<select name="concurrency"><option value="1">1 · conservative</option><option value="2">2</option><option value="3">3</option></select></label></div><p class="muted">Visible mode opens Chrome on the collector computer. Background display requires Linux/Xvfb. Shared browser admission remains active.</p></fieldset>

@@ -14,14 +14,23 @@ try {
  const page=await context.newPage();
  page.on('pageerror',err=>problems.push('JS: '+err.message));
  page.on('response',res=>{if(res.status()>=400&&res.url().startsWith(base))problems.push(res.status()+' '+res.url());});
- const sections=['overview','collectors','runs','scheduler','quotes','quality','index','heatmap','elasticity','backtest','sources','basket','diagnostics','api','audit'];
+ const sections=['overview','collectors','runs','scheduler','quotes','quality','index','heatmap','elasticity','backtest','basket','diagnostics','api','audit'];
  for(const section of sections){
   await page.goto(base+(section==='overview'?'/':'/workspace/'+section+'/'));
   await page.locator('#main h1').waitFor({timeout:15000});
+  if(await page.locator('#sidebar').getByText('Source governance',{exact:true}).count())throw new Error('Removed governance navigation is still visible');
   if(await page.locator('#main').getByText('Connection needs attention.',{exact:true}).count())throw new Error('Data did not load for '+section);
   if(['overview','heatmap','index','backtest','sources'].includes(section))await page.screenshot({path:path.join(out,section+'-desktop.png'),fullPage:true});
   console.log(section+': rendered');
  }
+ await page.goto(base+'/workspace/sources/');await page.locator('#main h1').waitFor();
+ if(!page.url().endsWith('/workspace/collectors/'))throw new Error('Old governance URL did not redirect to collectors');
+ await page.goto(base+'/collectors/airindia/');await page.locator('#main h1').waitFor();
+ await page.locator('[data-action=configure-collector]').click();
+ await page.locator('#collector-form input[name=min_interval]').waitFor();
+ if(await page.locator('#collector-form input[name=terms_url]').count())throw new Error('Collector settings still require a terms form');
+ await page.locator('#detail-dialog .close-dialog').click();
+ await page.screenshot({path:path.join(out,'collector-desktop.png'),fullPage:true});
  await page.goto(base+'/');await page.locator('#main h1').waitFor();
  await page.getByRole('button',{name:'+ New collection',exact:true}).click();
  await page.locator('#composer').waitFor({state:'visible'});

@@ -77,7 +77,9 @@ def panel(request, section='overview', source_slug=None):
         return redirect('setup')
     if not request.user.is_authenticated:
         return redirect('login')
-    valid = {'overview', 'collectors', 'runs', 'scheduler', 'quotes', 'quality', 'index', 'heatmap', 'elasticity', 'backtest', 'sources', 'basket', 'api', 'diagnostics', 'audit'}
+    if section == 'sources':
+        return redirect('/workspace/collectors/')
+    valid = {'overview', 'collectors', 'runs', 'scheduler', 'quotes', 'quality', 'index', 'heatmap', 'elasticity', 'backtest', 'basket', 'api', 'diagnostics', 'audit'}
     if section not in valid:
         raise Http404()
     return render(request, 'desk/panel.html', {'section': section, 'selected_source': source_slug or '',
@@ -141,8 +143,7 @@ def state(request):
         'quality': list(Quote.objects.values('quality').annotate(count=Count('id'))),
         'today': timezone.localdate(), 'now': timezone.now(),
         'collection_days': len({timezone.localdate(t) for t in Quote.objects.values_list('collected_at', flat=True)}),
-        'notices': ['OTA entries are extension slots; live adapters and verified dataset imports are not configured.',
-            'Source access review is required before enabling scheduled live collection.']})
+        'notices': ['OTA integrations are deferred. The five airline collectors can be run directly.']})
 
 
 @api_access()
@@ -296,33 +297,21 @@ def schedules(request, schedule_id=None):
 def source_update(request, slug):
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed.'}, status=405)
-    source = get_object_or_404(Source, pk=slug)
+    source = get_object_or_404(Source, pk=slug, kind='airline')
     data = body(request)
-    if data.get('reviewed') is True:
-        if not data.get('terms_url') or not data.get('policy_note'):
-            raise ValueError('Record the terms URL and your access review before enabling this source.')
-        report = inspect_robots(source)
-        source.robots_report = report; source.robots_checked_at = timezone.now()
-        source.save(update_fields=['robots_report', 'robots_checked_at'])
-        if not report.get('allowed'):
-            raise ValueError('Robots inspection did not permit the configured navigation. Live collection cannot proceed. ' + report.get('reason', ''))
-        source.min_interval = max(source.min_interval, report.get('crawl_delay') or 20)
-        source.terms_url = data['terms_url']; source.policy_note = data['policy_note']
-        source.reviewed_at = timezone.now(); source.policy_status = 'reviewed'
     if data.get('resume') is True:
-        if not data.get('policy_note'):
-            raise ValueError('Record how access was checked before resuming.')
         source.paused_reason = ''; source.paused_at = None
-        source.policy_note = data['policy_note']
     if 'live_enabled' in data:
-        if data['live_enabled'] and (source.policy_status != 'reviewed' or not source.adapter):
-            raise ValueError('A reviewed source and configured live adapter are required.')
-        source.live_enabled = data['live_enabled'] is True
+        if not isinstance(data['live_enabled'], bool):
+            raise ValueError('Collector availability must be true or false.')
+        if data['live_enabled'] and not source.adapter:
+            raise ValueError('A configured live adapter is required.')
+        source.live_enabled = data['live_enabled']
     if 'min_interval' in data:
         source.min_interval = max(integer(data['min_interval'], 'Launch interval', 20, 86400), source.robots_report.get('crawl_delay') or 20)
     source.full_clean(); source.save()
-    Audit.objects.create(actor=request.user, action='source.reviewed', target=source.pk,
-        detail={'live_enabled': source.live_enabled, 'policy_note': source.policy_note})
+    Audit.objects.create(actor=request.user, action='collector.updated', target=source.pk,
+        detail={'live_enabled': source.live_enabled, 'paused_reason': source.paused_reason, 'min_interval': source.min_interval})
     return JsonResponse(source_json(source))
 
 

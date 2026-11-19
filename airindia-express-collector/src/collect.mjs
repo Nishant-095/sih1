@@ -38,6 +38,21 @@ export async function withDeadline(operation, milliseconds, label) {
 const pageText = page => withDeadline(page.locator('body').innerText({ timeout: 2500 }),
   3000, 'Read page state').catch(() => '');
 
+export async function dismissCookieConsent(page) {
+  const choices = [
+    [page.locator('#onetrust-consent-sdk').getByRole('button', { name: /^reject all$/i }), 'rejected_optional'],
+    [page.getByRole('button', { name: /^accept(?: all)?$/i }), 'accepted']
+  ];
+  for (const [buttons, choice] of choices) {
+    const button = buttons.filter({ visible: true }).first();
+    if (!await button.isVisible().catch(() => false)) continue;
+    await button.click({ timeout: 5000 });
+    await page.locator('.onetrust-pc-dark-filter').first().waitFor({ state: 'hidden', timeout: 5000 });
+    return choice;
+  }
+  return null;
+}
+
 export async function launchBrowser(profile, options) {
   const browserExecutable = () => chromeExecutable({ chromiumExecutable: chromium.executablePath() });
   const userAgentProfile = options.userAgentProfile === 'chrome-compatible' ?
@@ -582,8 +597,7 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
       await page.waitForTimeout(500);
     }
     await stageLog('form_ready');
-    const accept = page.getByRole('button', { name: /^accept$/i }).filter({ visible: true }).first();
-    if (await accept.isVisible().catch(() => false)) await accept.click({ timeout: 5000 });
+    await dismissCookieConsent(page);
     const journeyType = page.locator('button[aria-label^="fc-booking-journey-type"]').filter({ visible: true }).first();
     if (await journeyType.isVisible().catch(() => false) &&
         !/one[ -]?way/i.test(await journeyType.getAttribute('aria-label') || '')) {
@@ -591,6 +605,7 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
       await page.getByRole('option', { name: /^one[ -]?way$/i }).click();
     }
     await sleep(options.interactionDelayMs);
+    await dismissCookieConsent(page);
     await openAirport(page, 'origin', query.origin, options.interactionDelayMs);
     await openAirport(page, 'destination', query.destination, options.interactionDelayMs);
     await chooseDate(page, query.travelDate, options.interactionDelayMs);
