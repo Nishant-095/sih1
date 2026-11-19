@@ -15,6 +15,11 @@ installation does not guarantee that an airline will return a fare.
 
 ## Choose a collector
 
+The new [Django central panel](central-panel/README.md) connects the five
+independent collectors with live worker monitoring, scheduling, safe rechecks,
+normalized observations and APIx analysis. It runs at http://127.0.0.1:8000/.
+Source access review and a separate worker are required for live collection.
+
 | Collector | Local page | Source and operating-system setup |
 | --- | --- | --- |
 | IndiGo | http://127.0.0.1:8787/ | [indigo-collector/README.md](indigo-collector/README.md) |

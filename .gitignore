@@ -11,5 +11,9 @@
 **/__pycache__/
 **/*.pyc
 **/*.har
+**/.venv/
+central-panel/var/
+central-panel/staticfiles/
+central-panel/*.sqlite3*
 **/premium-audit.json
 **/yolov8m-seg.pt

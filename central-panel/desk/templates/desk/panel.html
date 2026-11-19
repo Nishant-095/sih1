@@ -1,0 +1,59 @@
+{% load static %}
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="{% static 'desk/favicon.svg' %}" type="image/svg+xml">
+<title>APIx — Airfare Observatory</title><meta name="theme-color" content="#101112">
+<link rel="stylesheet" href="{% static 'desk/panel.css' %}"></head>
+<body data-section="{{ section }}" data-source="{{ selected_source }}" data-admin="{{ is_admin|yesno:'true,false' }}">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar" aria-label="Main navigation">
+    <a class="brand" href="/" aria-label="APIx overview"><span class="brand-mark">↗</span><span>API<span class="brand-x">x</span><small>AIRFARE OBSERVATORY</small></span></a>
+    <div class="workspace-label"><span class="status-dot"></span> INDIA · DOMESTIC NETWORK</div>
+    <nav>
+      <a href="/" data-nav="overview"><span>◫</span> Overview</a>
+      <details open><summary><span>⌁</span> Collection network</summary><div class="nav-nest">
+        <a href="/workspace/collectors/" data-nav="collectors">All collectors <b>05</b></a>
+        {% for source in sources %}<a href="/collectors/{{ source.slug }}/" data-source-nav="{{ source.slug }}"><i class="source-dot {{ source.slug }}"></i>{{ source.name }}</a>{% endfor %}
+      </div></details>
+      <a href="/workspace/runs/" data-nav="runs"><span>≡</span> Run history</a>
+      <a href="/workspace/scheduler/" data-nav="scheduler"><span>▦</span> Scheduler</a>
+      <div class="nav-label">INTELLIGENCE</div>
+      <details open><summary><span>↗</span> Price intelligence</summary><div class="nav-nest">
+        <a href="/workspace/index/" data-nav="index">Airfare Price Index</a>
+        <a href="/workspace/heatmap/" data-nav="heatmap">Sector heatmap</a>
+        <a href="/workspace/elasticity/" data-nav="elasticity">Booking windows</a>
+        <a href="/workspace/backtest/" data-nav="backtest">Backtest & validation</a>
+      </div></details>
+      <a href="/workspace/quotes/" data-nav="quotes"><span>▤</span> Fare observations</a>
+      <a href="/workspace/quality/" data-nav="quality"><span>◇</span> Data quality</a>
+      <div class="nav-label">CONTROL</div>
+      <a href="/workspace/sources/" data-nav="sources"><span>⊞</span> Source governance</a>
+      <a href="/workspace/basket/" data-nav="basket"><span>⚖</span> Basket & weights</a>
+      <a href="/workspace/diagnostics/" data-nav="diagnostics"><span>⌘</span> Tests & diagnostics</a>
+      <a href="/workspace/api/" data-nav="api"><span>↔</span> API access</a>
+      <a href="/workspace/audit/" data-nav="audit"><span>◷</span> Activity log</a>
+    </nav>
+    <div class="sidebar-foot"><div class="avatar">{{ request.user.username|first|upper }}</div><div>{{ request.user.username }}<small>{% if is_admin %}Workspace administrator{% else %}Observer{% endif %}</small></div><form action="/logout/" method="post">{% csrf_token %}<button class="icon-button" aria-label="Sign out" title="Sign out">↪</button></form></div>
+  </aside>
+  <div class="main-shell">
+    <header class="topbar"><div class="breadcrumbs"><button class="icon-button menu-toggle" id="menu-toggle" aria-label="Toggle navigation" aria-expanded="false">☰</button><span class="muted">Workspace</span><span class="slash">/</span><span id="breadcrumb">Overview</span></div><div class="topbar-right"><span class="live-label" id="connection"><i class="status-dot"></i> Connecting</span><span class="clock" id="clock">IST</span><a href="/workspace/api/" class="icon-button" aria-label="API documentation">↗</a></div></header>
+    <main id="main" tabindex="-1"><div class="loading-screen"><div class="scan-glyph"><i></i><i></i><i></i></div><p>Connecting to the observatory…</p></div></main>
+    <footer class="page-foot"><span>APIx / SIH26056</span><span>Verified observations. Traceable decisions.</span><span id="last-updated">Asia/Kolkata</span></footer>
+  </div>
+</div>
+<dialog id="composer" class="drawer"><form id="run-form">
+  <div class="drawer-head"><div><div class="eyebrow" id="composer-kicker">COLLECTION CONTROL</div><h2 id="composer-title">Start a collection</h2></div><button type="button" class="icon-button close-dialog" aria-label="Close">×</button></div>
+  <div class="drawer-body">
+    <label>Collection name<input name="name" value="Domestic fare collection" maxlength="140" required></label>
+    <fieldset><legend>01 / Sources</legend><p class="muted">Choose independent collectors. Access review must be complete.</p><div id="source-options" class="choice-grid"></div></fieldset>
+    <fieldset><legend>02 / Route basket</legend><div id="route-options" class="choice-grid routes"></div><label class="mt">Custom airport pairs<textarea name="custom_routes" rows="2" placeholder="DEL-PNQ, HYD-BOM"></textarea></label></fieldset>
+    <fieldset><legend>03 / Advance purchase</legend><div class="window-options"><label class="choice"><input type="checkbox" name="windows" value="1" checked>T+1</label><label class="choice"><input type="checkbox" name="windows" value="7" checked>T+7</label><label class="choice"><input type="checkbox" name="windows" value="15" checked>T+15</label><label class="choice"><input type="checkbox" name="windows" value="30" checked>T+30</label><label class="choice"><input type="checkbox" name="windows" value="45" checked>T+45</label></div><label class="mt">Additional window in days<input name="custom_window" type="number" min="1" max="330" placeholder="Optional, e.g. 9"></label></fieldset>
+    <fieldset><legend>04 / Browser & workers</legend><div class="form-row"><label>Browser mode<select name="browser_mode"><option value="headless">Native headless Chrome</option><option value="headed">Visible Chrome</option><option value="background">Background display · SpiceJet</option></select></label><label>Workers per source<select name="concurrency"><option value="1">1 · conservative</option><option value="2">2</option><option value="3">3</option></select></label></div><p class="muted">Visible mode opens Chrome on the collector computer. Background display requires Linux/Xvfb. Shared browser admission remains active.</p></fieldset>
+    <fieldset><legend>05 / Automatic rechecks</legend><label class="toggle-label"><input type="checkbox" name="auto_retry" checked> Recheck eligible temporary failures</label><div class="form-row mt"><label>Maximum central attempts<select name="max_attempts"><option value="2">2 attempts</option><option value="3">3 attempts</option><option value="1">1 attempt</option></select></label><label>Rest before recheck (seconds)<input name="retry_delay" type="number" min="60" max="86400" value="120" required></label></div><p class="muted">No automatic recheck after a CAPTCHA, access denial, rate limit or expired session. Every attempt is preserved.</p></fieldset>
+    <fieldset id="schedule-options" hidden><legend>06 / Schedule</legend><div class="form-row"><label>Frequency<select name="frequency"><option value="daily">Selected days</option><option value="interval">Fixed interval</option></select></label><label>At local time<input type="time" name="local_time" value="08:00"></label></div><div class="form-row mt"><label>Time zone<input name="timezone_name" value="Asia/Kolkata"></label><label>Interval (minutes)<input type="number" name="interval_minutes" value="1440" min="15"></label></div><div id="weekday-options" class="window-options mt"></div></fieldset>
+    <div id="plan-preview" class="plan-preview"></div><p id="form-error" class="form-error" role="alert"></p>
+  </div><div class="drawer-actions"><button type="button" class="button ghost close-dialog">Cancel</button><button type="submit" class="button primary" id="submit-run">Queue collection ↗</button></div>
+</form></dialog>
+<dialog id="detail-dialog" class="detail-dialog"><div class="drawer-head"><h2 id="detail-title">Details</h2><button class="icon-button close-dialog" aria-label="Close">×</button></div><div id="detail-body" class="drawer-body"></div></dialog>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="{% static 'desk/panel.js' %}" defer></script>
+</body></html>
