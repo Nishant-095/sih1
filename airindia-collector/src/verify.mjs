@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { parseSearchResponse, extractCardsFromHtml, matchFaresToCards } from './parse.mjs';
+import { resolveEvidenceFileInDirectory } from './evidence-path.mjs';
 
 const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 
@@ -12,12 +13,12 @@ export async function verifySavedEvidence(directory, result) {
   for (const [key, filename] of Object.entries(result.evidence || {})) {
     if (key.endsWith('Sha256') || !filename) continue;
     const digest = result.evidence[`${key}Sha256`];
-    if (!digest || path.basename(filename) !== filename) {
+    if (!digest || typeof filename !== 'string' || path.basename(filename) !== filename) {
       errors.push(`${key} has no valid filename or hash`);
       continue;
     }
     try {
-      if (sha256(await fs.readFile(path.join(directory, filename))) !== digest)
+      if (sha256(await fs.readFile(await resolveEvidenceFileInDirectory(directory, filename))) !== digest)
         errors.push(`${key} hash differs from the saved file`);
     } catch { errors.push(`${key} file is missing`); }
   }
@@ -35,9 +36,9 @@ export async function verifySearch(directory, savedResult = null, { allowLegacy 
       !result.evidence?.airlineResponse || !result.evidence?.resultScreenshot)
     errors.push('Fare or result evidence is missing');
   if (errors.length) return { ok: false, errors };
-  const response = await fs.readFile(path.join(directory, result.evidence.airlineResponse));
-  const page = await fs.readFile(path.join(directory, result.evidence.resultPage));
-  const screenshot = await fs.readFile(path.join(directory, result.evidence.resultScreenshot));
+  const response = await fs.readFile(await resolveEvidenceFileInDirectory(directory, result.evidence.airlineResponse));
+  const page = await fs.readFile(await resolveEvidenceFileInDirectory(directory, result.evidence.resultPage));
+  const screenshot = await fs.readFile(await resolveEvidenceFileInDirectory(directory, result.evidence.resultScreenshot));
   if (sha256(response) !== result.evidence.airlineResponseSha256 ||
       sha256(page) !== result.evidence.resultPageSha256 ||
       sha256(screenshot) !== result.evidence.resultScreenshotSha256)
@@ -62,10 +63,13 @@ export async function verifySearch(directory, savedResult = null, { allowLegacy 
     const unmatched = [...(offers || [])];
     for (const fare of result.fares) {
       const index = unmatched.findIndex(item => {
-        // Cabin is additive for older saved records only. Every other field
-        // remains part of the exact comparison, including unexpected fields.
+        // Cabin metadata is additive for older saved records only. Present
+        // fields and all core fare fields remain part of the exact comparison.
         const comparable = { ...item };
-        if (!Object.hasOwn(fare, 'cabin') && result.fareEvidenceVersion !== 2) delete comparable.cabin;
+        if (result.fareEvidenceVersion !== 2) {
+          if (!Object.hasOwn(fare, 'cabin')) delete comparable.cabin;
+          if (!Object.hasOwn(fare, 'segmentCabins')) delete comparable.segmentCabins;
+        }
         return JSON.stringify(comparable) === JSON.stringify(fare);
       });
       if (index < 0) errors.push(`Saved fare differs from airline response for ${fare.flight}`);

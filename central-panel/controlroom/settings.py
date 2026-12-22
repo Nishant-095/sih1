@@ -1,4 +1,6 @@
 import os
+import tempfile
+import uuid
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -8,12 +10,21 @@ STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
 SECRET_FILE = STATE_DIR / '.secret-key'
 if not SECRET_FILE.exists():
     from django.core.management.utils import get_random_secret_key
+    temporary_secret_file = STATE_DIR / f'.secret-key.{uuid.uuid4().hex}.tmp'
+    secret_fd = os.open(temporary_secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        fd = os.open(SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as handle:
+        with os.fdopen(secret_fd, 'w') as handle:
             handle.write(get_random_secret_key())
-    except FileExistsError:
-        pass
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            # Publish only a fully written key. Concurrent starters race on
+            # the atomic hard link; losers read the winner's complete file.
+            os.link(temporary_secret_file, SECRET_FILE)
+        except FileExistsError:
+            pass
+    finally:
+        temporary_secret_file.unlink(missing_ok=True)
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY') or SECRET_FILE.read_text()
 DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
 ALLOWED_HOSTS = os.environ.get('DJANGO_ALLOWED_HOSTS', '127.0.0.1,localhost,testserver').split(',')
@@ -37,7 +48,10 @@ WSGI_APPLICATION = 'controlroom.wsgi.application'
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3',
     'NAME': os.environ.get('PANEL_DATABASE', STATE_DIR / 'panel.sqlite3'),
     'OPTIONS': {'timeout': 30, 'transaction_mode': 'IMMEDIATE',
-        'init_command': 'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;'}}}
+        'init_command': 'PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;'},
+    # Threaded scheduler tests need the same WAL locking as the real database;
+    # SQLite shared in-memory tables cannot provide that concurrency behavior.
+    'TEST': {'NAME': str(Path(tempfile.gettempdir()) / f'sih-panel-tests-{uuid.uuid4().hex}.sqlite3')}}}
 AUTH_PASSWORD_VALIDATORS = [
     {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
     {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator'},
@@ -69,4 +83,8 @@ if os.environ.get('PANEL_TRUST_PROXY') == '1':
 DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
 FILE_UPLOAD_MAX_MEMORY_SIZE = 2 * 1024 * 1024
 NODE_BINARY = os.environ.get('PANEL_NODE', 'node')
-PANEL_SOURCE_WORKERS = max(1, min(3, int(os.environ.get('PANEL_SOURCE_WORKERS', '1'))))
+PANEL_BROWSER_EXECUTABLE = os.environ.get('PANEL_BROWSER_EXECUTABLE', '')
+PANEL_SOURCE_WORKERS = os.environ.get('PANEL_SOURCE_WORKERS', 'auto')
+PANEL_BLOCK_COOLDOWN_SECONDS = 300
+PANEL_BLOCK_RETRY_COOLDOWN_SECONDS = 300
+PANEL_PROXY_CONFIG = os.environ.get('PANEL_PROXY_CONFIG', '')

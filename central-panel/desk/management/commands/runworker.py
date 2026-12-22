@@ -12,6 +12,8 @@ from django.db.models import Q
 from django.utils import timezone
 from desk.models import Run, WorkerHeartbeat, Diagnostic
 from desk.services.execution import recover_workers, schedule_due, run_collection, run_diagnostic
+from desk.services.resources import collection_capacity
+from desk.services.recovery import prepare_access_recoveries
 
 
 class Command(BaseCommand):
@@ -21,6 +23,10 @@ class Command(BaseCommand):
         parser.add_argument('--once', action='store_true')
 
     def handle(self, *args, **options):
+        try:
+            capacity = collection_capacity(settings.PANEL_SOURCE_WORKERS)
+        except ValueError as error:
+            raise CommandError(str(error))
         # SQLite prototype: one orchestration owner, including across restarts.
         lock = open(settings.STATE_DIR / 'worker.lock', 'a+')
         try:
@@ -39,18 +45,26 @@ class Command(BaseCommand):
         worker = WorkerHeartbeat.objects.create(id=worker_id, pid=os.getpid(), host=socket.gethostname())
         stopping = threading.Event()
         def stop(*_):
+            if stopping.is_set():
+                return
             stopping.set()
             Run.objects.filter(worker_id=worker_id, status='running').update(stop_requested=True)
-        signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+        previous_handlers = {value: signal.signal(value, stop) for value in (signal.SIGTERM, signal.SIGINT)}
         def heartbeat():
-            while not stopping.wait(3):
+            try:
+                while not stopping.wait(3):
+                    close_old_connections()
+                    WorkerHeartbeat.objects.filter(pk=worker_id).update(last_seen=timezone.now())
+            finally:
                 close_old_connections()
-                WorkerHeartbeat.objects.filter(pk=worker_id).update(last_seen=timezone.now())
         thread = threading.Thread(target=heartbeat, daemon=True); thread.start()
-        self.stdout.write(f'Central worker {worker_id[:8]} ready.')
+        self.stdout.write(f"Central worker {worker_id[:8]} ready; paired airline rotation, "
+            f"up to {min(2, capacity['source_workers'], capacity['max_agents'])} browser agents, "
+            f"{capacity['total_bytes']/1024**3:.1f} GiB RAM, {capacity['available_bytes']/1024**3:.1f} GiB available.")
         try:
             while not stopping.is_set():
                 schedule_due()
+                prepare_access_recoveries()
                 run = Run.objects.filter(Q(status='queued') | Q(status='retry_wait', tasks__status='retry_wait', tasks__next_retry_at__lte=timezone.now())
                     | Q(status='retry_wait', tasks__status='queued')).distinct().order_by('created_at').first()
                 if run:
@@ -67,5 +81,10 @@ class Command(BaseCommand):
                 stopping.wait(1)
         finally:
             stopping.set()
-            WorkerHeartbeat.objects.filter(pk=worker_id).update(status='stopped', last_seen=timezone.now())
-            lock.close()
+            thread.join(timeout=5)
+            try:
+                WorkerHeartbeat.objects.filter(pk=worker_id).update(status='stopped', last_seen=timezone.now())
+            finally:
+                for value, handler in previous_handlers.items():
+                    signal.signal(value, handler)
+                lock.close()

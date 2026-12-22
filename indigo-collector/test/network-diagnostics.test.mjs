@@ -58,3 +58,38 @@ test('safe shape survives reordered CDP events and rejection evidence does not l
   assert.deepEqual(calls, ['Network.enable', 'Network.getResponseBody']);
   assert.doesNotMatch(JSON.stringify(diagnostics.events), /private-|Bearer|session=/);
 });
+
+test('records the current v3 endpoint and late CORS status after loadingFinished', async () => {
+  const session = new EventEmitter();
+  session.send = async () => {};
+  session.detach = async () => {};
+  const diagnostics = await observeNetwork({ context: () => ({ newCDPSession: async () => session }) });
+  const url = 'https://api-prod-skyplus.goindigo.in/flightsearch/v3/flight/search';
+  session.emit('Network.requestWillBeSent', { requestId: 'v3-post', type: 'Fetch', request: { url, method: 'POST' } });
+  session.emit('Network.loadingFinished', { requestId: 'v3-post' });
+  session.emit('Network.responseReceivedExtraInfo', { requestId: 'v3-post', statusCode: 503, headers: {} });
+  const status = diagnostics.events.find(event => event.kind === 'response_status');
+  assert.equal(status?.status, 503);
+  assert.equal(status?.url, url);
+  assert.equal(networkAccessFault(diagnostics.events, 0)?.code, 'SITE_NETWORK_FAILURE');
+  await diagnostics.close();
+});
+
+test('keeps flight-search status when unrelated critical asset events hit the cap', async () => {
+  const session = new EventEmitter();
+  session.send = async () => {};
+  session.detach = async () => {};
+  const diagnostics = await observeNetwork({ context: () => ({ newCDPSession: async () => session }) });
+  for (let index = 0; index < 401; index++) {
+    session.emit('Network.requestWillBeSent', { requestId: `asset-${index}`, type: 'Script', request: {
+      url: `https://www.goindigo.in/etc.clientlibs/skyplus6ev2/clientlibs/clientlib-site/resources/${index}.js`, method: 'GET'
+    } });
+  }
+  const url = 'https://api-prod-skyplus.goindigo.in/flightsearch/v3/flight/search';
+  session.emit('Network.requestWillBeSent', { requestId: 'flight', type: 'Fetch', request: { url, method: 'POST' } });
+  session.emit('Network.responseReceivedExtraInfo', { requestId: 'flight', statusCode: 403, headers: {} });
+  assert.equal(diagnostics.events.length, 400);
+  assert.ok(diagnostics.events.some(event => event.kind === 'response_status' && event.url === url));
+  assert.equal(networkAccessFault(diagnostics.events, 0)?.code, 'ACCESS_DENIED');
+  await diagnostics.close();
+});

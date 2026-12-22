@@ -2,21 +2,13 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { planSearches, runBatch } from './batch.mjs';
-import { verifyRun } from './verify.mjs';
-import { tryBrowserLease } from './browser-admission.mjs';
-import { backgroundDisplay } from './background-display.mjs';
+import {runRouteBatches,spawnRoute} from './route-batch.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const idPattern = /^[\w-]+$/;
 const alive = pid => { if (!Number.isInteger(pid) || pid <= 0) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
-const pause = (ms, signal) => new Promise(resolve => {
-  if (signal?.aborted) return resolve();
-  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
-  const timer = setTimeout(done, ms); signal?.addEventListener('abort', done, { once: true });
-});
 const send = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req) {
   if (!String(req.headers['content-type']).startsWith('application/json')) throw new Error('Send JSON input.');
@@ -25,47 +17,7 @@ async function body(req) {
   return JSON.parse(value || '{}');
 }
 
-async function collectSearch(query, mode, signal, onWorker = async () => {}, onProgress = async () => {}) {
-  let lease;
-  while (!signal.aborted && !(lease = await tryBrowserLease())) await pause(500, signal);
-  if (signal.aborted) { await lease?.release(); return { status: 'interrupted', cause: { code: 'USER_STOP' } }; }
-  try {
-    return await new Promise(resolve => {
-      const args = [path.join(root, 'src/collect.mjs'), '--search', `${query.origin}:${query.destination}:${query.travelDate}`, mode === 'headless' ? '--headless' : '--background'];
-      const child = spawn(process.execPath, args, { cwd: root, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
-      onWorker(child.pid || null).catch(() => {});
-      let output = '', error = '', killTimer, pending = '';
-      const stop = () => { child.kill('SIGTERM'); killTimer = setTimeout(() => child.kill('SIGKILL'), 8000); };
-      signal.addEventListener('abort', stop, { once: true });
-      if (child.pid) lease.attach(child.pid).catch(() => {});
-      child.stdout.on('data', data => {
-        output = (output + data).slice(-20000); pending += data;
-        const lines = pending.split('\n'); pending = lines.pop();
-        for (const line of lines) { try { const event = JSON.parse(line); if (event.event === 'stage') onProgress(event.stage).catch(() => {}); } catch {} }
-      });
-      child.stderr.on('data', data => { error = (error + data).slice(-2000); });
-      const cleanup = () => { clearTimeout(killTimer); signal.removeEventListener('abort', stop); };
-      child.on('error', e => { cleanup(); resolve({ status: 'failed', cause: { code: 'WORKER_ERROR', detail: e.message } }); });
-      child.on('close', async () => {
-        cleanup();
-        if (signal.aborted) return resolve({ status: 'interrupted', cause: { code: 'USER_STOP' } });
-        try {
-          const summary = JSON.parse(output.trim().split('\n').at(-1));
-          if (!idPattern.test(summary.run)) throw new Error('Invalid run identifier');
-          const dir = path.join(root, 'runs', summary.run);
-          const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
-          if (['ok', 'empty'].includes(result.status)) {
-            const verified = await verifyRun(dir, query);
-            if (!verified.ok) throw new Error(verified.errors.join('; '));
-          }
-          resolve({ ...result, runId: summary.run });
-        } catch (e) { resolve({ status: 'failed', cause: { code: 'WORKER_ERROR', detail: error || e.message } }); }
-      });
-    });
-  } finally { await lease.release(); await onWorker(null); }
-}
-
-export async function createServer({ runRoot = path.join(root, 'web-runs'), collector = collectSearch, intervalMs = 20000 } = {}) {
+export async function createServer({ runRoot = path.join(root, 'web-runs'), evidenceRoot = path.join(root, 'runs'), collector = null, routeCollector = spawnRoute, intervalMs = 20000, dateSearchIntervalMs = 10000 } = {}) {
   let active = null, controller;
   const writes = new Map();
   await fs.mkdir(runRoot, { recursive: true, mode: 0o700 });
@@ -101,6 +53,22 @@ export async function createServer({ runRoot = path.join(root, 'web-runs'), coll
   }
   const server = http.createServer(async (req, res) => {
     try {
+      // The collector exposes saved fares and accepts commands on loopback.
+      // Reject DNS-rebinding Host headers and browser requests from other
+      // origins before serving either data or state-changing routes.
+      const host = String(req.headers.host || '').toLowerCase();
+      const hostMatch = /^(127\.0\.0\.1|localhost):(\d+)$/.exec(host);
+      if (!hostMatch || Number(hostMatch[2]) !== server.address()?.port) {
+        return send(res, 403, { error: 'Local access only.' });
+      }
+      if (req.headers.origin) {
+        let origin;
+        try { origin = new URL(req.headers.origin); } catch {}
+        if (!origin || origin.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(origin.hostname) ||
+            origin.port !== hostMatch[2]) {
+          return send(res, 403, { error: 'Cross-site requests are not accepted.' });
+        }
+      }
       const url = new URL(req.url, 'http://127.0.0.1');
       if (req.method === 'GET' && ['/', '/app.js', '/styles.css'].includes(url.pathname)) {
         const filename = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
@@ -115,7 +83,13 @@ export async function createServer({ runRoot = path.join(root, 'web-runs'), coll
       }
       const evidence = /^\/evidence\/([\w-]+)\/(result\.json|availability\.json|cards\.json|results\.html|results\.png|failure\.html|failure\.png)$/.exec(url.pathname);
       if (req.method === 'GET' && evidence) {
-        const content = await fs.readFile(path.join(root, 'runs', evidence[1], evidence[2]));
+        const base = await fs.realpath(evidenceRoot);
+        const runPath = path.join(base, evidence[1]);
+        const runDirectory = await fs.realpath(runPath);
+        if (runDirectory !== runPath) return send(res, 403, { error: 'Invalid run path.' });
+        const filename = await fs.realpath(path.join(runDirectory, evidence[2]));
+        if (!filename.startsWith(runDirectory + path.sep)) return send(res, 403, { error: 'Evidence path is outside the run directory.' });
+        const content = await fs.readFile(filename);
         res.writeHead(200, { 'content-type': evidence[2].endsWith('.png') ? 'image/png' : 'application/octet-stream', 'content-disposition': `attachment; filename="${evidence[2]}"`, 'x-content-type-options': 'nosniff' }); return res.end(content);
       }
       if (req.method === 'POST' && url.pathname === '/api/stop') {
@@ -124,12 +98,18 @@ export async function createServer({ runRoot = path.join(root, 'web-runs'), coll
         return send(res, 200, { run: active });
       }
       if (req.method === 'POST' && url.pathname === '/api/run') {
-        const input = await body(req), queries = planSearches(input.searches), mode = input.mode === 'headless' ? 'headless' : 'background';
+        const input = await body(req), queries = planSearches(input.searches), mode = input.mode ?? 'headless';
+        if (!['headless','visible','background'].includes(mode)) throw new Error('Choose native headless, visible browser, or virtual display mode');
         if (active && ['running', 'stopping'].includes(active.status)) return send(res, 409, { error: 'A batch is already running.' });
-        const job = { id: `${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`, ownerPid: process.pid, startedAt: new Date().toISOString(), status: 'running', mode, policy: { intervalMs, maxRetries: 1, retryWaitMs: Math.max(20000, intervalMs) }, tasks: queries.map(query => ({ query, status: 'queued', fares: [] })) };
+        const job = { id: `${new Date().toISOString().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`, ownerPid: process.pid, startedAt: new Date().toISOString(), status: 'running', mode, policy: { intervalMs, dateSearchIntervalMs, routeBatches:!collector, maxRetries:collector?1:0, retryWaitMs:300000 }, tasks: queries.map(query => ({ query, status: 'queued', fares: [] })) };
         controller = new AbortController(); const signal = controller.signal; active = job;
         await save(job);
-        runBatch(queries, query => collector(query, mode, signal, async pid => { job.workerPid = pid; await save(job); }, async stage => { const task = job.tasks.find(t => t.status === 'running'); if (task) { task.stage = stage; await save(job); } }), { intervalMs, signal, onUpdate: async tasks => { job.tasks = tasks; await save(job); } })
+        const onWorker=async pid=>{job.workerPid=pid;await save(job);};
+        const onUpdate=async tasks=>{job.tasks=tasks;await save(job);};
+        const collection=collector
+          ? runBatch(queries,query=>collector(query,mode,signal,onWorker,async stage=>{const task=job.tasks.find(t=>t.status==='running');if(task){task.stage=stage;await save(job);}}),{intervalMs,signal,onUpdate})
+          : runRouteBatches(queries,routeCollector,{mode,signal,intervalMs,dateSearchIntervalMs,onWorker,onUpdate});
+        collection
           .then(async result => { Object.assign(job, result, { finishedAt: new Date().toISOString() }); await save(job); })
           .catch(async error => { job.status = 'failed'; job.error = error.message; await save(job); });
         return send(res, 201, { run: job });
@@ -143,11 +123,8 @@ export async function createServer({ runRoot = path.join(root, 'web-runs'), coll
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.SPICEJET_PORT || 8790);
-  const display = await backgroundDisplay();
-  process.env.SPICEJET_BACKGROUND_DISPLAY = display.display;
-  const server = await createServer().catch(async error => { await display.close(); throw error; });
-  server.on('close', () => { display.close().catch(() => {}); });
-  server.on('error', error => { console.error(error.message); process.exitCode = 1; display.close().catch(() => {}); });
+  const server = await createServer();
+  server.on('error', error => { console.error(error.message); process.exitCode = 1; });
   server.listen(port, '127.0.0.1', () => console.log(`SpiceJet local page: http://127.0.0.1:${server.address().port}`));
   process.once('SIGTERM', () => server.close());
   process.once('SIGINT', () => server.close());

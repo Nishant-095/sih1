@@ -37,6 +37,35 @@ test('saved run verifier rejects empty and unfinished manifests', async () => {
   }
 });
 
+test('saved run verifier reports malformed manifest JSON shapes instead of crashing', async () => {
+  for (const contents of ['null', '[]', '{']) {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'akasa-bad-manifest-'));
+    try {
+      await fs.writeFile(path.join(directory, 'manifest.json'), contents);
+      const report = await verifyRun(directory);
+      assert.equal(report.ok, false);
+      assert.equal(report.checks[0].name, 'manifest');
+    } finally { await fs.rm(directory, { recursive: true, force: true }); }
+  }
+});
+
+test('saved run verifier does not follow a symlinked search directory', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'akasa-search-link-'));
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'akasa-search-link-out-'));
+  try {
+    const query = { origin: 'DEL', destination: 'BOM', travelDate: '2026-11-01' };
+    const name = '01-DEL-BOM-2026-11-01';
+    await fs.writeFile(path.join(directory, 'manifest.json'), JSON.stringify({ id: 'linked', status: 'complete', searches: [query] }));
+    await fs.writeFile(path.join(outside, 'result.json'), JSON.stringify({ query, status: 'failed', fares: [] }));
+    await fs.symlink(outside, path.join(directory, name));
+    const report = await verifyRun(directory);
+    assert.equal(report.ok, false);
+    assert.match(report.checks[0].errors.join(' '), /symlink|unsafe/i);
+  } finally {
+    await Promise.all([directory, outside].map(value => fs.rm(value, { recursive: true, force: true })));
+  }
+});
+
 test('saved run verifier binds each result to its manifest query and status', async () => {
   const query = { origin: 'DEL', destination: 'BOM', travelDate: '2026-11-01' };
   const directory = await savedRun({ id: 'mismatch', status: 'complete', searches: [query] });
@@ -50,6 +79,18 @@ test('saved run verifier binds each result to its manifest query and status', as
     assert.equal(report.ok, false);
     assert.match(report.checks[0].errors.join(' '), /query does not match manifest/);
     assert.match(report.checks.at(-1).errors.join(' '), /claims completion/);
+  } finally { await fs.rm(directory, { recursive: true, force: true }); }
+});
+
+test('unknown saved search statuses fail verification', async () => {
+  const query = { origin: 'DEL', destination: 'BOM', travelDate: '2026-11-01' };
+  const directory = await savedRun({ id: 'unknown-status', status: 'complete', searches: [query] });
+  try {
+    const resultPath = path.join(directory, '01-DEL-BOM-2026-11-01', 'result.json');
+    await fs.writeFile(resultPath, JSON.stringify({ query, status: 'verified', fares: [], issues: [] }));
+    const report = await verifyRun(directory);
+    assert.equal(report.ok, false);
+    assert.match(report.checks[0].errors.join(' '), /status is verified/);
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
@@ -98,15 +139,27 @@ test('a non-complete run can never pass even when every search verifies', async 
       }]
     } };
     const responseText = JSON.stringify(response);
+    const submittedRequest = JSON.stringify({ criteria: [{ stations: {
+      originStationCodes: ['DEL'], destinationStationCodes: ['BOM'] },
+      dates: { beginDate: `${query.travelDate}T00:00:00` } }],
+      passengers: { types: [{ type: 'ADT', count: 1 }] },
+      codes: { currencyCode: 'INR', promotionCode: '' } });
+    const formHtml = '<html><body><input type="radio" name="oneway" value="ONE_WAY" checked>' +
+      '<input name="From" value="Delhi (DEL)"><input name="To" value="Mumbai (BOM)">' +
+      '<input name="DepartureDate" value="Sun, 01 Nov 2026"></body></html>';
     const evidence = {
       resultPage: 'results.html', resultPageSha256: await writeEvidence('results.html', page),
       resultScreenshot: 'results.png',
-      resultScreenshotSha256: await writeEvidence('results.png', Buffer.alloc(1000, 1)),
+      resultScreenshotSha256: await writeEvidence('results.png', Buffer.concat([
+        Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jXioAAAAASUVORK5CYII=', 'base64'),
+        Buffer.alloc(1024)])),
       rowHtml: 'row.html', rowHtmlSha256: await writeEvidence('row.html', row),
       airlineResponse: 'response.json',
       airlineResponseSha256: await writeEvidence('response.json', responseText),
+      submittedRequest: 'request.json',
+      submittedRequestSha256: await writeEvidence('request.json', submittedRequest),
       formPage: 'form.html',
-      formPageSha256: await writeEvidence('form.html', '<div>DEL BOM</div>')
+      formPageSha256: await writeEvidence('form.html', formHtml)
     };
     const fare = { ...query, collectedAt: '2026-10-29T00:00:00Z', flight: 'QP1234',
       flights: ['QP1234'], departureTime: '10:00', arrivalTime: '12:00',
@@ -127,6 +180,33 @@ test('a non-complete run can never pass even when every search verifies', async 
     await fs.writeFile(manifestPath, JSON.stringify(manifest));
     const completeReport = await verifyRun(directory);
     assert.equal(completeReport.ok, true, JSON.stringify(completeReport));
+    const resultPath = path.join(searchDir, 'result.json');
+    const validResultText = await fs.readFile(resultPath, 'utf8');
+    const wrongDate = JSON.parse(validResultText);
+    const badRequest = JSON.stringify({ criteria: [{ stations: {
+      originStationCodes: ['DEL'], destinationStationCodes: ['BOM'] },
+      dates: { beginDate: '2026-11-02T00:00:00' } }],
+      passengers: { types: [{ type: 'ADT', count: 1 }] },
+      codes: { currencyCode: 'INR', promotionCode: '' } });
+    await fs.writeFile(path.join(searchDir, 'request.json'), badRequest);
+    wrongDate.fares[0].evidence.submittedRequestSha256 = digest(badRequest);
+    await fs.writeFile(resultPath, JSON.stringify(wrongDate));
+    assert.equal((await verifyRun(directory)).ok, false,
+      'the fare verifier must reject a submitted POST for a different date');
+    await fs.writeFile(path.join(searchDir, 'request.json'), submittedRequest);
+    await fs.writeFile(resultPath, validResultText);
+    const invalidIssues = JSON.parse(validResultText);
+    invalidIssues.issues = {};
+    await fs.writeFile(resultPath, JSON.stringify(invalidIssues));
+    assert.equal((await verifyRun(directory)).ok, false, 'non-array issues cannot be treated as no issues');
+    await fs.writeFile(resultPath, validResultText);
+    const outside = path.join(directory, 'outside-row.html');
+    await fs.writeFile(outside, row);
+    await fs.rm(path.join(searchDir, 'row.html'));
+    await fs.symlink(outside, path.join(searchDir, 'row.html'));
+    assert.equal((await verifyRun(directory)).ok, false, 'evidence symlinks cannot escape the search directory');
+    await fs.rm(path.join(searchDir, 'row.html'));
+    await fs.writeFile(path.join(searchDir, 'row.html'), row);
     manifest.status = 'failed';
     await fs.writeFile(manifestPath, JSON.stringify(manifest));
     const report = await verifyRun(directory);

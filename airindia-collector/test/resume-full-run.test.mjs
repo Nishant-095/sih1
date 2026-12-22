@@ -45,7 +45,8 @@ async function savedRun(root, run) {
   return { file, contents };
 }
 
-test('retryFailed selects only the 32 unfinished original searches and preserves the source run', async () => {
+test('retryFailed selects only the unfinished original searches and preserves the source run', async t => {
+  t.mock.timers.enable({apis:['Date'],now:new Date('2026-10-28T13:00:00Z')});
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airindia-full-run-resume-'));
   const source = makeSourceRun();
   const { file, contents } = await savedRun(root, source);
@@ -63,7 +64,7 @@ test('retryFailed selects only the 32 unfinished original searches and preserves
     const expected = source.tasks.slice(22);
     assert.deepEqual(admittedPlan.tasks.map(task => [task.origin, task.destination, task.travelDate, task.offset]),
       expected.map(task => [task.origin, task.destination, task.travelDate, task.offset]));
-    assert.equal(admittedPlan.tasks.length, 32);
+    assert.equal(admittedPlan.tasks.length, expected.length);
     assert.deepEqual(createdRetryOf, { runId: sourceId, taskIds: expected.map(task => task.id) });
     assert.deepEqual(result.retryOf, createdRetryOf);
     assert.equal(admittedPlan.browserMode, 'headless');

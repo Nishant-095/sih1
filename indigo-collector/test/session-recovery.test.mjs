@@ -13,6 +13,16 @@ test('only one owned Chromium retry can reset an invalid session', () => {
   assert.equal(mayResetIndigoSession({ ...base, launcherOwned: false }), false);
 });
 
+test('central zero-retry turns can prepare an invalid owned session for a deferred attempt', () => {
+  const base = {code:'SESSION_INVALID', resetUsed:false, attempt:0, retries:0,
+    browserEngine:'chromium', cdpUrl:'worker-owned', launcherOwned:true, deferRetry:true};
+  assert.equal(mayResetIndigoSession(base),true);
+  assert.equal(mayResetIndigoSession({...base,deferRetry:false}),false);
+  assert.equal(mayResetIndigoSession({...base,launcherOwned:false}),false);
+  assert.equal(mayResetIndigoSession({...base,resetUsed:true}),false);
+  assert.equal(mayResetIndigoSession({...base,code:'ACCESS_DENIED'}),false);
+});
+
 test('session reset only clears IndiGo origins and cookies', async () => {
   const calls = [];
   const session = {

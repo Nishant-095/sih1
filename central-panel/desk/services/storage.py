@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from .csv_export import safe_csv_cell
 
 
 def collection_day(value):
@@ -54,7 +55,7 @@ def archive_database(database, output):
                 writer.writerow([column[0] for column in cursor.description] + ['collection_day_ist'])
                 for row in cursor:
                     day = collection_day(row['collected_at_utc'])
-                    writer.writerow(list(row) + [day])
+                    writer.writerow([safe_csv_cell(value) for value in list(row) + [day]])
                     days[day]['quotes'] += 1
                     if row['evidence_verified'] and row['quality'] == 'accepted' and row['cabin'].lower() == 'economy':
                         days[day]['comparable_quotes'] += 1

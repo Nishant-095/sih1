@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { newSearchPage, keepOnlySearchPage, prepareSearchProfile } from './browser-tabs.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -11,6 +12,8 @@ import { verifySearch } from './verify.mjs';
 import { chromeExecutable } from './browser-path.mjs';
 import { resolveEntryUrl } from './entry-url.mjs';
 import { resolveUserAgentProfile } from './user-agent-profile.mjs';
+import { backgroundDisplay, assertVirtualDisplayEnv } from './background-display.mjs';
+import { openResultsEdit } from './route-edit.mjs';
 export { resolveEntryUrl } from './entry-url.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,7 +21,8 @@ const HANDOFF = '/in/en/refx-booking.html';
 const RESULTS_WAIT_TIMEOUT_MS = 45000;
 const DENIAL = new Set(['CAPTCHA', 'ACCESS_DENIED', 'RATE_LIMITED', 'SESSION_EXPIRED']);
 const RETRYABLE = new Set(['TIMEOUT', 'SITE_NETWORK_FAILURE', 'FORM_UNCONFIRMED',
-  'AIRPORT_PICKER_UNAVAILABLE', 'CALENDAR_NAVIGATION_FAILED', 'RESULTS_NOT_RENDERED', 'RESULTS_UNVERIFIED']);
+  'AIRPORT_PICKER_UNAVAILABLE', 'CALENDAR_NAVIGATION_FAILED', 'RESULTS_NOT_RENDERED', 'RESULTS_UNVERIFIED',
+  'EVIDENCE_CAPTURE_FAILED']);
 const stamp = () => new Date().toISOString();
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
@@ -40,7 +44,7 @@ export function summarizePostSubmitNetwork(network, limit = 12) {
 export function parseArgs(args) {
   const options = { searches: [], mode: 'headless', output: path.join(root, 'runs'),
     profile: null, proxy: null, proxyUser: null, proxyPassword: null,
-    interactionDelayMs: 1800, minIntervalMs: 20000, retries: 1, externalChrome: false,
+    interactionDelayMs: 1800, minIntervalMs: 10000, retries: 1, externalChrome: false,
     browser: 'chrome', entryUrl: undefined, userAgentProfile: null, disableHttp2: false,
     simpleCaptcha: false, localCaptchaSolver: false, audioCaptchaSolver: false,
     deferVerification: false };
@@ -48,6 +52,7 @@ export function parseArgs(args) {
     const arg = args[index];
     if (arg === '--headed') { options.mode = 'headed'; continue; }
     if (arg === '--headless') { options.mode = 'headless'; continue; }
+    if (arg === '--background') { options.mode = 'background'; continue; }
     if (arg === '--external-chrome') { options.externalChrome = true; continue; }
     if (arg === '--disable-http2') { options.disableHttp2 = true; continue; }
     if (arg === '--simple-captcha') { options.simpleCaptcha = true; continue; }
@@ -88,8 +93,10 @@ export function parseArgs(args) {
     throw new Error('--browser must be chrome or firefox');
   if (options.disableHttp2 && options.browser !== 'chrome')
     throw new Error('--disable-http2 is available for Chrome only');
+  if (!['headless', 'headed', 'background'].includes(options.mode)) throw new Error('Choose headless, headed, or background browser mode.');
   const nativeHeadlessChrome = options.mode === 'headless' && options.browser === 'chrome' && !options.proxy;
-  if (nativeHeadlessChrome) options.externalChrome = true;
+  const nativeBackgroundChrome = options.mode === 'background' && options.browser === 'chrome' && !options.proxy;
+  if (nativeHeadlessChrome || nativeBackgroundChrome) options.externalChrome = true;
   options.userAgentProfile ??= nativeHeadlessChrome ? 'chrome-compatible' : 'native';
   if (!['native', 'chrome-compatible'].includes(options.userAgentProfile) ||
       (options.userAgentProfile === 'chrome-compatible' &&
@@ -130,41 +137,99 @@ async function freeLoopbackPort() {
 }
 
 export async function launchBrowser(manifest, options) {
+  if (options.mode === 'background') assertVirtualDisplayEnv(options.browserEnv || process.env);
+  const proxy = process.env.AIRFARE_CHROME_PROXY_SERVER ?
+    await import('../../central-panel/bridge/proxy-observation.mjs') : null;
+  manifest.profile = proxy?.profileForRoute(manifest.profile) || manifest.profile;
   if (options.disableHttp2 && options.browser !== 'chrome')
     throw new Error('--disable-http2 is available for Chrome only');
+  if (options.browser === 'chrome') await prepareSearchProfile(manifest.profile);
   const executablePath = options.browser === 'firefox' ? null : chromeExecutable({ chromiumExecutable: chromium.executablePath() });
   const userAgentProfile = options.userAgentProfile === 'chrome-compatible' ? await resolveUserAgentProfile(executablePath) : null;
   if (!options.externalChrome) {
     const engine = options.browser === 'firefox' ? firefox : chromium;
-    const context = await engine.launchPersistentContext(manifest.profile, {
+    let context;
+    let launchPromise;
+    let signalPromise;
+    let sessionClose;
+    const detachSignals = () => {
+      process.off('SIGTERM', onTerm);
+      process.off('SIGINT', onInt);
+      process.off('SIGHUP', onHup);
+    };
+    const closeSession = async () => {
+      if (sessionClose) return sessionClose;
+      sessionClose = (async () => {
+        detachSignals();
+        await context?.close().catch(() => {});
+      })();
+      return sessionClose;
+    };
+    const onSignal = code => {
+      if (signalPromise) return signalPromise;
+      signalPromise = (async () => {
+        if (launchPromise && !context) {
+          await Promise.race([launchPromise.catch(() => {}), sleep(15000)]);
+        }
+        await closeSession();
+        await options.onBackgroundDisplayClose?.();
+        process.exit(code);
+      })();
+      return signalPromise;
+    };
+    const onTerm = () => onSignal(143);
+    const onInt = () => onSignal(130);
+    const onHup = () => onSignal(129);
+    process.once('SIGTERM', onTerm);
+    process.once('SIGINT', onInt);
+    process.once('SIGHUP', onHup);
+    launchPromise = engine.launchPersistentContext(manifest.profile, {
       ...(options.browser === 'chrome' ? { executablePath } : {}),
+      handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
       headless: options.mode === 'headless', viewport: { width: 1440, height: 900 },
-      ...(options.browser === 'chrome' && options.disableHttp2 ? { args: ['--disable-http2'] } : {}),
-      ...(options.proxy ? { proxy: { server: options.proxy,
+      ...(options.browser === 'chrome' ? { args: [...(proxy?.browserProxyArgs() || []), '--disable-setuid-sandbox', ...(options.mode === 'background' ? ['--ozone-platform=x11'] : []), ...(options.disableHttp2 ? ['--disable-http2'] : [])] } : {}),
+      ...(options.browserEnv ? { env: options.browserEnv } : {}),
+      ...(proxy ? proxy.browserProxyContextOptions() : options.proxy ? { proxy: { server: options.proxy,
         ...(options.proxyUser ? { username: options.proxyUser } : {}),
         ...(options.proxyPassword ? { password: options.proxyPassword } : {}) } } : {})
     });
+    try { context = await launchPromise; }
+    catch (error) { detachSignals(); throw error; }
+    try { await proxy?.verifyBrowserProxy(context); } catch (error) { await closeSession(); throw error; }
     const browser = context.browser();
     const http2FlagEvidence = options.disableHttp2 ? {
       requested: true, flag: '--disable-http2',
       observed: null, evidenceSource: 'Playwright launch option'
     } : { requested: false, flag: null, observed: false, evidenceSource: 'not requested' };
     return { context, browserVersion: browser?.version() || null,
-      http2FlagEvidence, close: () => context.close() };
+      http2FlagEvidence, close: closeSession };
   }
   const port = await freeLoopbackPort();
   const chrome = spawn(executablePath, [
+    ...(proxy?.browserProxyArgs() || []),
     `--user-data-dir=${manifest.profile}`, `--remote-debugging-port=${port}`,
     '--remote-debugging-address=127.0.0.1', '--no-first-run', '--no-default-browser-check',
+    ...(options.mode === 'headless' ? ['--disable-setuid-sandbox'] : ['--no-sandbox']),
     '--window-size=1440,900', ...(options.mode === 'headless' ? ['--headless', '--no-startup-window'] : ['about:blank']),
+    ...(options.mode === 'background' ? ['--ozone-platform=x11'] : []),
     ...(options.disableHttp2 ? ['--disable-http2'] : []),
     ...(userAgentProfile ? [`--user-agent=${userAgentProfile.userAgent}`] : [])
-  ], { stdio: 'ignore' });
+  ], { stdio: 'ignore', ...(options.browserEnv ? { env: options.browserEnv } : {}) });
   let launchError = null;
   chrome.on('error', error => { launchError = error; });
   const running = () => chrome.exitCode === null && chrome.signalCode === null;
-  const stopChrome = async () => {
+  const stopChrome = async (graceful = false) => {
     if (!running()) return;
+    // Browser.close initiates shutdown before the cookie store is flushed.
+    // Give the actual Chrome process time to exit before forcing its launcher.
+    if (graceful) {
+      await new Promise(resolve => {
+        let timer;
+        const done = () => {clearTimeout(timer); chrome.off('exit', done); resolve();};
+        chrome.once('exit', done);timer = setTimeout(done, 3000);
+      });
+      if (!running()) return;
+    }
     await new Promise(resolve => {
       let timer;
       const done = () => { clearTimeout(timer); resolve(); };
@@ -174,8 +239,19 @@ export async function launchBrowser(manifest, options) {
     });
   };
   const onExit = () => { if (running()) chrome.kill('SIGTERM'); };
-  const onTerm = async () => { await stopChrome(); process.exit(143); };
-  const onInt = async () => { await stopChrome(); process.exit(130); };
+  // Signals must use the same browser shutdown as a completed search. Killing
+  // just a snap/shell launcher can leave its actual browser and tabs alive.
+  let closeSession = stopChrome;
+  const onTerm = async () => {
+    await closeSession();
+    await options.onBackgroundDisplayClose?.();
+    process.exit(143);
+  };
+  const onInt = async () => {
+    await closeSession();
+    await options.onBackgroundDisplayClose?.();
+    process.exit(130);
+  };
   process.once('exit', onExit); process.once('SIGTERM', onTerm); process.once('SIGINT', onInt);
   const detach = () => { process.off('exit', onExit); process.off('SIGTERM', onTerm); process.off('SIGINT', onInt); };
   try {
@@ -190,6 +266,7 @@ export async function launchBrowser(manifest, options) {
     if (!browser) throw new Error('Chrome debugging endpoint did not become ready');
     const context = browser.contexts()[0];
     if (!context) throw new Error('Chrome did not provide a persistent browser context');
+    await proxy?.verifyBrowserProxy(context);
     if (options.mode === 'headless' && context.pages().length) {
       await Promise.all(context.pages().map(page => page.close().catch(() => {})));
       throw new Error('Headless Chrome restored profile tabs despite --no-startup-window; refusing to continue');
@@ -209,10 +286,23 @@ export async function launchBrowser(manifest, options) {
       observed: processEvidence ? processEvidence.observedDisableHttp2Argument === '--disable-http2' : null,
       evidenceSource: processEvidence ? processEvidence.evidenceSource : 'launch arguments'
     } : { requested: false, flag: null, observed: false, evidenceSource: 'not requested' };
-    return { context, browserVersion: browser.version(), processEvidence, http2FlagEvidence, userAgentProfile, cdpUrl: `http://127.0.0.1:${port}`, close: async () => {
-      try { await browser.close().catch(() => {}); }
-      finally { await stopChrome(); detach(); }
-    } };
+    let closing;
+    closeSession = () => closing ??= (async () => {
+      let timer;
+      try {
+        // A CDP connection's close can merely disconnect. Close the browser
+        // itself so a system/snap launch wrapper cannot leave its window open.
+        await Promise.race([(async () => {
+          const session = await browser.newBrowserCDPSession();
+          await session.send('Browser.close');
+        })(), new Promise(resolve => { timer = setTimeout(resolve, 3000); })]).catch(() => {});
+      } finally {
+        clearTimeout(timer);
+        await browser.close().catch(() => {});
+        await stopChrome(true); detach();
+      }
+    })();
+    return { context, browserVersion: browser.version(), processEvidence, http2FlagEvidence, userAgentProfile, cdpUrl: `http://127.0.0.1:${port}`, close: closeSession };
   } catch (error) {
     await stopChrome(); detach();
     throw error;
@@ -221,21 +311,34 @@ export async function launchBrowser(manifest, options) {
 
 async function sourceFingerprint() {
   const files = ['src/collect.mjs', 'src/parse.mjs', 'src/verify.mjs', 'src/web-jobs.mjs',
-    'src/browser-path.mjs', 'src/entry-url.mjs', 'src/user-agent-profile.mjs', 'src/local_recaptcha_solver.py',
-    'src/local_audio_solver.py', 'package-lock.json'];
+    'src/browser-path.mjs', 'src/browser-tabs.mjs', 'src/profile-cleanup.mjs', 'src/entry-url.mjs', 'src/user-agent-profile.mjs', 'src/local_recaptcha_solver.py',
+    'src/local_audio_solver.py', 'src/background-display.mjs', 'package-lock.json'];
   return hash(Buffer.concat(await Promise.all(files.map(file => fs.readFile(path.join(root, file))))));
 }
 async function writeJson(file, value) {
   await fs.writeFile(file, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
 }
-async function savePage(page, directory, label) {
+export async function savePage(page, directory, label) {
   const html = await page.content().catch(() => null);
-  const screenshot = await page.screenshot({ fullPage: true, timeout: 15000 }).catch(() => null);
+  let screenshot = await page.screenshot({ fullPage: true, timeout: 15000 }).catch(() => null);
+  let screenshotScope = screenshot ? 'full-page' : null;
+  if (!screenshot) {
+    // A tall results page can fail full-page capture while its viewport is
+    // healthy. Keep the full HTML and make one bounded local capture attempt.
+    screenshot = await page.screenshot({ fullPage: false, timeout: 5000 }).catch(() => null);
+    if (screenshot) screenshotScope = 'viewport';
+  }
   if (html) await fs.writeFile(path.join(directory, `${label}.html`), html, { mode: 0o600 });
   if (screenshot) await fs.writeFile(path.join(directory, `${label}.png`), screenshot, { mode: 0o600 });
   return { html: html ? `${label}.html` : null, htmlSha256: html ? hash(html) : null,
     screenshot: screenshot ? `${label}.png` : null,
-    screenshotSha256: screenshot ? hash(screenshot) : null };
+    screenshotSha256: screenshot ? hash(screenshot) : null, screenshotScope };
+}
+
+export function assertResultCapture(savedPage) {
+  if (!savedPage.html || !savedPage.htmlSha256 || !savedPage.screenshot || !savedPage.screenshotSha256)
+    throw codedError('EVIDENCE_CAPTURE_FAILED',
+      'Air India result HTML or screenshot could not be saved after bounded capture attempts');
 }
 
 async function runLocalSolver(cdpUrl, directory, mode = 'image') {
@@ -373,11 +476,16 @@ export async function confirmSelectedAirport(field, code, city,
   throw codedError('FORM_UNCONFIRMED', `Airport ${code} did not finish selection: ${JSON.stringify(state)}`);
 }
 
+export function homepageAirportField(scope, field) {
+  return scope.locator(
+    `.ai-origin-destination__field--${field} .ai-origin-destination__field-container, ` +
+    `.ai-origin-destination__field-container[aria-label="Select ${field} airport"]`
+  ).filter({ visible: true }).first();
+}
+
 export async function selectAirport(page, label, code, delayMs = 0) {
-  const homepageField = page.locator(label === 'FROM'
-    ? '.ai-origin-destination__field-container[aria-label="Select origin airport"]'
-    : '.ai-origin-destination__field-container[aria-label="Select destination airport"]')
-    .filter({ visible: true }).first();
+  const field = label === 'FROM' ? 'origin' : 'destination';
+  const homepageField = homepageAirportField(page, field);
   if (await homepageField.count()) {
     const input = homepageField.locator('input[role="combobox"]');
     await input.click({ timeout: 10000 });
@@ -386,7 +494,22 @@ export async function selectAirport(page, label, code, delayMs = 0) {
     const option = page.getByRole('option').filter({
       has: page.locator(`.ai-autocomplete-option__airport-code:text-is("${code}")`)
     }).first();
-    await option.waitFor({ state: 'visible', timeout: 10000 });
+    try { await option.waitFor({ state: 'visible', timeout: 10000 }); }
+    catch {
+      const access = await classifyPageFailure(page,
+        codedError('AIRPORT_PICKER_UNAVAILABLE', `Air India did not show airport ${code}`), []);
+      if (DENIAL.has(access.code)) throw codedError(access.code, access.detail);
+      if ((await input.inputValue()).trim() !== code)
+        throw codedError('FORM_UNCONFIRMED', `Airport input changed while waiting for ${code}`);
+      // A fresh profile can render the widget before its airport data arrives.
+      // Reopen/retype the same code once so late data can populate the options.
+      await input.click({ timeout: 10000 });
+      await input.fill('');
+      await input.fill(code);
+      await option.waitFor({ state: 'visible', timeout: 20000 }).catch(() => {
+        throw codedError('AIRPORT_PICKER_UNAVAILABLE', `Air India did not load airport ${code} in the ${label} picker`);
+      });
+    }
     const city = (await option.locator('.ai-autocomplete-option__city').innerText()).split(',')[0].trim();
     if (!city) throw codedError('FORM_UNCONFIRMED', `Airport ${code} option has no city`);
     await sleep(delayMs);
@@ -451,12 +574,11 @@ export async function selectDate(page, isoDate, delayMs = 0) {
   const month = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(date);
   const option = `${date.getUTCFullYear()}-${date.getUTCMonth()}`;
   const day = String(date.getUTCDate());
-  const homepage = page.locator('.ai-booking-widget--desktop.ai-booking-widget--homepage')
-    .filter({ visible: true }).first();
-  if (await homepage.count()) {
+  const bookingWidget = page.locator('.ai-booking-widget').filter({ visible: true }).first();
+  if (await bookingWidget.count() && await bookingWidget.locator('button[aria-label="Open date picker"]').count()) {
     // The same button also contains Add Return. Its center can open return
     // selection; target the visible departure field itself.
-    await homepage.locator('button[aria-label="Open date picker"] .ai-booking-widget__date-field')
+    await bookingWidget.locator('button[aria-label="Open date picker"] .ai-booking-widget__date-field')
       .first().click({ timeout: 10000 });
     const calendar = page.locator('.ai-date-picker').filter({ visible: true }).first();
     await calendar.waitFor({ state: 'visible', timeout: 10000 });
@@ -476,14 +598,24 @@ export async function selectDate(page, isoDate, delayMs = 0) {
     if (!await dateButton.isVisible().catch(() => false) || !await dateButton.isEnabled())
       throw codedError('CALENDAR_NAVIGATION_FAILED', `The calendar did not offer ${isoDate}`);
     await dateButton.click({ timeout: 10000 });
-    // The homepage one-way picker commits and closes on date selection. Other
-    // widget versions keep an explicit confirmation button. Support both, then
+    // The one-way picker commits and closes on date selection. Other widget
+    // versions keep an explicit confirmation button. Support both, then
     // verify the committed date and trip mode rather than trusting the click.
     const confirm = calendar.getByRole('button', { name: 'Confirm', exact: true });
     const commitDeadline = Date.now() + 10000;
-    while (await calendar.isVisible().catch(() => false)) {
+    let confirmed = false;
+    if (await calendar.isVisible().catch(() => false)) {
       if (await confirm.isVisible().catch(() => false) && await confirm.isEnabled()) {
         await confirm.click({ timeout: 10000 });
+        confirmed = true;
+      } else {
+        await page.keyboard.press('Escape');
+      }
+    }
+    while (await calendar.isVisible().catch(() => false)) {
+      if (!confirmed && await confirm.isVisible().catch(() => false) && await confirm.isEnabled()) {
+        await confirm.click({ timeout: 10000 });
+        confirmed = true;
         break;
       }
       if (Date.now() >= commitDeadline)
@@ -518,16 +650,16 @@ export async function confirmBookingForm(page, query, { dateOnly = false, airpor
   const dateLabel = `${String(date.getUTCDate()).padStart(2, '0')} ${new Intl.DateTimeFormat('en-US',
     { month: 'short', timeZone: 'UTC' }).format(date).toUpperCase()} ${date.getUTCFullYear()}`;
   const normalized = text => text.replace(/,/g, '').replace(/\s+/g, ' ').trim().toUpperCase();
-  const homepage = page.locator('.ai-booking-widget--desktop.ai-booking-widget--homepage')
+  const desktopWidget = page.locator('.ai-booking-widget--desktop')
     .filter({ visible: true }).first();
-  if (await homepage.count()) {
-    const dates = normalized(await homepage.locator('button[aria-label="Open date picker"]').innerText());
-    const oneWay = homepage.locator('input[value="one-way"]');
+  if (await desktopWidget.count()) {
+    const dates = normalized(await desktopWidget.locator('button[aria-label="Open date picker"]').innerText());
+    const oneWay = desktopWidget.locator('input[value="one-way"]');
     if (!dates.includes(dateLabel) || !/ADD RETURN/.test(dates) || !await oneWay.isChecked())
       throw codedError('FORM_UNCONFIRMED', 'The homepage did not confirm the requested one-way departure date');
     if (!dateOnly) {
       for (const [field, expected] of [['origin', query.origin], ['destination', query.destination]]) {
-        const container = homepage.locator(`.ai-origin-destination__field-container[aria-label="Select ${field} airport"]`);
+        const container = homepageAirportField(desktopWidget, field);
         const input = container.locator('input[role="combobox"]');
         const actual = await input.inputValue();
         const city = (await container.locator('.ai-origin-destination__bottom-label').innerText()).trim();
@@ -537,7 +669,7 @@ export async function confirmBookingForm(page, query, { dateOnly = false, airpor
           throw codedError('FORM_UNCONFIRMED', `The homepage ${field} changed after selection`);
       }
     }
-    return homepage;
+    return desktopWidget;
   }
   const widget = page.locator('.ai-booking-widget').first();
   const text = normalized(await widget.innerText());
@@ -551,7 +683,7 @@ export async function confirmBookingForm(page, query, { dateOnly = false, airpor
 
 export async function waitForMatchingResults(pageOrGet, responses, query, network,
   { timeoutMs = RESULTS_WAIT_TIMEOUT_MS, pollingMs = 1000, onSiteError = null, onSiteRetry = null,
-    onNetworkSnapshot = null, siteErrorSettleMs = 0, diagnostics = null, now = Date.now } = {}) {
+    onNetworkSnapshot = null, siteErrorSettleMs = 0, allowSiteRetry = true, diagnostics = null, now = Date.now } = {}) {
   const startedAt = now();
   const deadline = startedAt + timeoutMs;
   let previousMatch = null;
@@ -586,6 +718,7 @@ export async function waitForMatchingResults(pageOrGet, responses, query, networ
         }
         if (access.code !== 'SITE_ERROR') continue;
         await onSiteError?.();
+        if (!allowSiteRetry) throw codedError('SITE_ERROR', access.detail);
         if (!await retry.isVisible().catch(() => false) || !await retry.isEnabled())
           throw codedError('SITE_ERROR', access.detail);
         siteRetriedAt = now();
@@ -683,10 +816,29 @@ export function isFareResponsePath(target, contentType) {
   return /json/i.test(contentType || '') && /availability|offer|flight|journey|shopping/i.test(target.path) && !target.path.startsWith('/nNnW/');
 }
 
+export function isFreshSearchResponse(request, { armedRequests, requestStartedAt, submittedAt } = {}) {
+  if (armedRequests?.has(request)) return true;
+  return Boolean(requestStartedAt && submittedAt &&
+    Date.parse(requestStartedAt) >= Date.parse(submittedAt));
+}
+
+export function earliestRequestStart(current, candidate) {
+  if (!candidate || !Number.isFinite(Date.parse(candidate))) return current || null;
+  if (!current || !Number.isFinite(Date.parse(current)) || Date.parse(candidate) < Date.parse(current)) return candidate;
+  return current;
+}
+
+export function latestRequestStart(current, candidate) {
+  if (!candidate || !Number.isFinite(Date.parse(candidate))) return current || null;
+  if (!current || !Number.isFinite(Date.parse(current)) || Date.parse(candidate) > Date.parse(current)) return candidate;
+  return current;
+}
+
 const isFareApiRequest = value => {
   const target = airIndiaLocation(value);
   return target?.host === 'api.airindia.com' &&
-    ['/cbiz-booking/v2/prime/search/air-bounds', '/cbiz-booking/v2/prime/search/air-calendar'].includes(target.path);
+    ['/cbiz-booking/v2/prime/search/air-bounds', '/cbiz-booking/v2/prime/search/air-calendar',
+      '/cbiz-booking/v2/prime/auth/token'].includes(target.path);
 };
 
 function sanitizedHttpLocation(value) {
@@ -697,7 +849,7 @@ function sanitizedHttpLocation(value) {
   } catch { return null; }
 }
 
-// Capture only status and failure metadata for the current fare endpoints. CDP
+// Capture only status and failure metadata for fare and booking-auth endpoints. CDP
 // requestIds stay in memory and let us join ExtraInfo even when CORS prevents
 // Playwright from constructing a Response. Headers and bodies are never read.
 export function createCdpFareNetworkCapture({ getSession, submittedAt = () => null,
@@ -860,7 +1012,7 @@ export function createCdpFareNetworkCapture({ getSession, submittedAt = () => nu
 
 // Context events include a popup's initial navigation response, which can arrive
 // before page-level listeners are installed. Scope them to this attempt's pages.
-export function observeSearchPages(context, initialPage, { onResponse, onRequestFailed, onPage = () => {} }) {
+export function observeSearchPages(context, initialPage, { onRequest = () => {}, onResponse, onRequestFailed, onPage = () => {} }) {
   const pages = new Set([initialPage]);
   const popupListeners = new Map();
   const observe = candidate => {
@@ -892,34 +1044,63 @@ export function observeSearchPages(context, initialPage, { onResponse, onRequest
   };
   const response = async value => {
     let source;
-    try { source = value.request().frame().page(); } catch { return; }
+    try { source = value.request().frame().page(); } catch {
+      // Service-worker initiated requests have no frame. This browser context is
+      // dedicated to this collector attempt, so official Air India API traffic
+      // can still be attributed to its initial page without widening scope.
+      const target = airIndiaLocation(value.url());
+      if (target?.host === 'api.airindia.com' && target.path.startsWith('/cbiz-booking/v2/prime/search/'))
+        return onResponse?.(value, initialPage, { serviceWorker: true });
+      return;
+    }
     if (await belongs(source)) onResponse(value, source);
+  };
+  const request = async value => {
+    let source;
+    try { source = value.frame().page(); } catch {
+      const target = airIndiaLocation(value.url());
+      if (target?.host === 'api.airindia.com' && target.path.startsWith('/cbiz-booking/v2/prime/search/'))
+        return onRequest(value, initialPage, { serviceWorker: true });
+      return;
+    }
+    if (await belongs(source)) onRequest(value, source);
   };
   const failed = async value => {
     let source;
-    try { source = value.frame().page(); } catch { return; }
+    try { source = value.frame().page(); } catch {
+      const target = airIndiaLocation(value.url());
+      if (target?.host === 'api.airindia.com' && target.path.startsWith('/cbiz-booking/v2/prime/search/'))
+        return onRequestFailed(value, initialPage, { serviceWorker: true });
+      return;
+    }
     if (await belongs(source)) onRequestFailed(value, source);
   };
   context.on('response', response);
+  context.on('request', request);
   context.on('requestfailed', failed);
   return { pages, dispose: () => {
     context.off('response', response);
+    context.off('request', request);
     context.off('requestfailed', failed);
     for (const [candidate, listener] of popupListeners) candidate.off('popup', listener);
   } };
 }
 
-async function collectAttempt(context, query, directory, options, log, attempt, cdpUrl) {
-  let page = await context.newPage();
+async function collectAttempt(context, query, directory, options, log, attempt, cdpUrl, routeBatchState = null) {
+  let page = routeBatchState?.page && !routeBatchState.page.isClosed() ? routeBatchState.page : await newSearchPage(context);
   await page.addLocatorHandler(page.locator('#onetrust-accept-btn-handler'), async accept => {
     await accept.click({ timeout: 5000 });
     await log('cookie_consent_dismissed', { query, attempt });
   });
   const network = [];
+  const pageErrors = [], pageErrorListeners = new Map();
   const completedResponses = [];
   let observedHandoff = null;
   let submitted = false;
+  let captureArmed = false;
   let submittedAt = null;
+  let authoritativeSubmittedAt = null;
+  const armedSearchRequests = new WeakSet();
   let stage = 'browser_ready';
   let evidence = {};
   const stageLog = async value => { stage = value; await log('stage', { query, attempt, stage: value }); };
@@ -931,7 +1112,24 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
   });
   await cdpNetwork?.attach(page);
   const observed = observeSearchPages(context, page, {
+    onRequest: request => {
+      const target = airIndiaLocation(request.url());
+      if (target?.path !== HANDOFF && target?.path !== '/cbiz-booking/v2/prime/search/air-bounds') return;
+      if (!captureArmed) return;
+      armedSearchRequests.add(request);
+      const started = request.timing().startTime;
+      const observedAt = Number.isFinite(started) && started > 0 ? new Date(started).toISOString() : stamp();
+      if (!submittedAt) submittedAt = observedAt;
+      if (target.path === '/cbiz-booking/v2/prime/search/air-bounds' && routeBatchState) {
+        routeBatchState.lastSubmittedAt = latestRequestStart(routeBatchState.lastSubmittedAt, observedAt);
+      }
+    },
     onPage: candidate => {
+      const listener = error => {
+        if (pageErrors.length < 30) pageErrors.push({at: stamp(), message: String(error.message)
+          .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').slice(0,700)});
+      };
+      candidate.on('pageerror', listener);pageErrorListeners.set(candidate, listener);
       if (submitted) page = candidate;
       void cdpNetwork?.attach(candidate);
     },
@@ -940,20 +1138,34 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
     if (!target) return;
     const requestStart = response.request().timing().startTime;
     const requestStartedAt = Number.isFinite(requestStart) && requestStart > 0 ? new Date(requestStart).toISOString() : null;
-    const postSubmit = Boolean(submittedAt && requestStartedAt &&
-      Date.parse(requestStartedAt) >= Date.parse(submittedAt));
+    const armed = armedSearchRequests.has(response.request());
+    // Playwright may expose timing.startTime only after response. For the exact
+    // request armed by this search transaction, use that authoritative start
+    // rather than the later event-listener fallback timestamp.
+    if (armed && target.path === '/cbiz-booking/v2/prime/search/air-bounds' && requestStartedAt) {
+      authoritativeSubmittedAt = earliestRequestStart(authoritativeSubmittedAt, requestStartedAt);
+      submittedAt = authoritativeSubmittedAt;
+      if (routeBatchState) {
+        routeBatchState.lastSubmittedAt = latestRequestStart(routeBatchState.lastSubmittedAt, requestStartedAt);
+      }
+    }
+    const postSubmit = isFreshSearchResponse(response.request(), { armedRequests: armedSearchRequests,
+      requestStartedAt, submittedAt });
     const record = { at: stamp(), ...target, contentType: response.headers()['content-type'] || '',
       requestStartedAt, postSubmit,
       navigationResponse: isMainFrameNavigation(response.request(), responsePage),
       fareResponse: isFareResponsePath(target, response.headers()['content-type']) };
     const searchApiPath = /(?:api|availability|offer|flight|journey|shopping|air-bounds)/i.test(record.path) &&
       !record.path.startsWith('/nNnW/');
-    if (record.status >= 400 || record.path === HANDOFF || record.navigationResponse ||
+    const bookingAsset = target.host === 'assets.airindia.com' && target.path.startsWith('/ibe/ai-prime-booking/');
+    if (record.status >= 400 || record.path === HANDOFF || record.navigationResponse || bookingAsset ||
         (postSubmit && searchApiPath)) network.push(record);
     if (submitted && record.path === HANDOFF && record.method === 'POST') observedHandoff = response;
-    if (submitted && record.status === 200 && record.requestStartedAt &&
-        Date.parse(record.requestStartedAt) >= Date.parse(submittedAt) && /json/i.test(record.contentType) &&
-        !record.path.startsWith('/nNnW/') && /api|availability|offer|flight|search|journey|shopping/i.test(record.path))
+    if ((submitted || armed) && record.status === 200 && record.requestStartedAt &&
+        isFreshSearchResponse(response.request(), { armedRequests: armedSearchRequests,
+          requestStartedAt: record.requestStartedAt, submittedAt }) && /json/i.test(record.contentType) &&
+        !record.path.startsWith('/nNnW/') && !record.path.includes('/auth/') &&
+        /api|availability|offer|flight|search|journey|shopping/i.test(record.path))
       void response.text().then(body => {
         const candidate = { record, body };
         completedResponses.push(candidate);
@@ -974,17 +1186,30 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
   });
   try {
     await stageLog('browser_ready');
-    const home = await navigateToEntry(page, options);
-    await stageLog('homepage_loaded');
-    if ([401, 403, 429].includes(home?.status())) {
-      const code = { 401: 'SESSION_EXPIRED', 403: 'ACCESS_DENIED', 429: 'RATE_LIMITED' }[home.status()];
-      throw codedError(code, `Air India booking page returned HTTP ${home.status()}`);
+    const editExistingResults = Boolean(routeBatchState?.hasResults &&
+      await page.locator('.ai-pb-flight-card-wrapper').count().catch(() => 0));
+    let originSelection = null, destinationSelection = null;
+    if (editExistingResults) {
+      await stageLog('results_edit_open');
+      await openResultsEdit(page);
+      await stageLog('results_edit_ready');
+    } else {
+      const home = await navigateToEntry(page, options);
+      await stageLog('homepage_loaded');
+      if ([401, 403, 429].includes(home?.status())) {
+        const code = { 401: 'SESSION_EXPIRED', 403: 'ACCESS_DENIED', 429: 'RATE_LIMITED' }[home.status()];
+        throw codedError(code, `Air India booking page returned HTTP ${home.status()}`);
+      }
+      await selectOneWay(page, options.interactionDelayMs);
+      await stageLog('airports_ready');
+      originSelection = await selectAirport(page, 'FROM', query.origin, options.interactionDelayMs);
+      destinationSelection = await selectAirport(page, 'TO', query.destination, options.interactionDelayMs);
     }
-    await selectOneWay(page, options.interactionDelayMs);
-    await stageLog('airports_ready');
-    const originSelection = await selectAirport(page, 'FROM', query.origin, options.interactionDelayMs);
-    const destinationSelection = await selectAirport(page, 'TO', query.destination, options.interactionDelayMs);
-    await selectDate(page, query.travelDate, options.interactionDelayMs);
+    // On Air India's results editor, choosing a date may itself trigger the
+    // official fare API before the visible Search click. Arm capture only after
+    // the editor is open, so any such request is still fresh for this query.
+    if (editExistingResults) captureArmed = true;
+    await selectDate(page, query.travelDate, editExistingResults ? 0 : options.interactionDelayMs);
     await stageLog('form_confirmed');
     const form = await savePage(page, directory, `form-attempt-${attempt}`);
     evidence.formPage = form.html;
@@ -997,17 +1222,21 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
     if (!await search.isEnabled()) throw codedError('FORM_UNCONFIRMED', 'Air India search remained disabled');
     const homepageWidget = await page.locator('.ai-booking-widget--desktop.ai-booking-widget--homepage')
       .filter({ visible: true }).count() > 0;
-    const handoffWait = homepageWidget ? null : page.waitForResponse(response => {
+    // Results-page Modify submits the refreshed booking widget in place and
+    // produces fresh air-bounds evidence directly; it does not perform the
+    // homepage's booking handoff. Keep the same strict downstream verification.
+    const handoffExpected = !homepageWidget && !editExistingResults;
+    const handoffWait = !handoffExpected ? null : page.waitForResponse(response => {
       const target = site(response.url());
       return target?.path === HANDOFF && response.request().method() === 'POST';
     }, { timeout: 50000 }).catch(() => null);
-    submittedAt = stamp();
     submitted = true;
+    captureArmed = true;
     await search.click({ timeout: 12000 });
     await stageLog('search_submitted');
     if (homepageWidget) await sleep(2500);
-    const handoff = homepageWidget ? observedHandoff : await handoffWait;
-    if (!homepageWidget && !handoff) throw codedError('SITE_NETWORK_FAILURE', 'No Air India booking handoff response arrived');
+    const handoff = homepageWidget ? observedHandoff : handoffExpected ? await handoffWait : null;
+    if (handoffExpected && !handoff) throw codedError('SITE_NETWORK_FAILURE', 'No Air India booking handoff response arrived');
     const handoffBody = handoff ? await handoff.text().catch(() => null) : null;
     if (handoffBody) {
       const filename = `booking-response-attempt-${attempt}.html`;
@@ -1062,6 +1291,7 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
       { timeoutMs: RESULTS_WAIT_TIMEOUT_MS, diagnostics: resultsDiagnostics,
         onNetworkSnapshot: cdpNetwork ? () => cdpNetwork.snapshot(network) : null,
         siteErrorSettleMs: cdpNetwork ? 500 : 0,
+        allowSiteRetry: options.retries > 0,
         onSiteError: () => log('site_error_detected', { query, attempt, stage }),
         onSiteRetry: () => log('site_retry', { query, attempt, stage, count: 1, limit: 'per-collector-attempt' }) });
     const resultPage = await savePage(page, directory, `results-attempt-${attempt}`);
@@ -1069,6 +1299,8 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
     evidence.resultPageSha256 = resultPage.htmlSha256;
     evidence.resultScreenshot = resultPage.screenshot;
     evidence.resultScreenshotSha256 = resultPage.screenshotSha256;
+    if (resultPage.screenshotScope === 'viewport')
+      await log('evidence_screenshot_fallback', { query, attempt, scope: 'viewport' });
     // Preserve completed candidate evidence even if the rendered markup has
     // changed. Pending bodies never extend the bounded results wait.
     const responses = [...completedResponses];
@@ -1099,6 +1331,9 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
         throw codedError(resultsDiagnostics.comparisonErrorCode, resultsDiagnostics.comparisonError);
       throw codedError('RESULTS_UNVERIFIED', detail);
     }
+    // Even deferred verification must not report a missing required capture as
+    // an ok result. The HTML and response candidates above remain as evidence.
+    assertResultCapture(resultPage);
     if (!await page.locator('.ai-pb-flight-card-wrapper').count())
       throw codedError('RESULTS_NOT_RENDERED', 'Air India displayed no flight cards after results stabilization');
     await stageLog('results_rendered');
@@ -1116,9 +1351,10 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
     await stageLog('fare_verified');
     await log('fare_verified', { query, attempt, exactAirportFlightCount: fares.length,
       renderedFlightCount: cards.length, lowestDisplayedFare: Math.min(...fares.map(fare => fare.price.displayedTotal)) });
+    if (routeBatchState) routeBatchState.hasResults = true;
     return { status: 'ok', fareEvidenceVersion: 2, stage, query, collectedAt: stamp(), fares,
       expectedJourneys: fares.length, coverage: { captured: fares.length, expectedJourneys: fares.length },
-      network, evidence, responseEvidenceVersion: 1,
+      network, pageErrors, evidence, responseEvidenceVersion: 1,
       airlineResponseProvenance: { ...offer.record, submittedAt, bodySha256: hash(offer.body) }, attempt };
   } catch (error) {
     await cdpNetwork?.flush(network);
@@ -1130,33 +1366,39 @@ async function collectAttempt(context, query, directory, options, log, attempt, 
     evidence.failureScreenshotSha256 = failure.screenshotSha256;
     await log('failure', { query, attempt, stage, cause, network });
     return { status: DENIAL.has(cause.code) ? 'blocked' : 'failed', stage, cause, query,
-      collectedAt: stamp(), fares: [], network, evidence, attempt };
+      collectedAt: stamp(), fares: [], network, pageErrors, evidence, attempt };
   } finally {
+    if (routeBatchState && page && !page.isClosed()) routeBatchState.page = page;
     observed.dispose();
+    for (const [candidate, listener] of pageErrorListeners) candidate.off('pageerror', listener);
     await cdpNetwork?.dispose();
-    await Promise.allSettled([...observed.pages].map(candidate => candidate.close()));
+    await keepOnlySearchPage(context, page);
   }
 }
 
 export async function collect(options) {
   if (!Array.isArray(options.searches) || !options.searches.length || options.searches.length > 54)
     throw new Error('Provide 1–54 searches');
+  if (new Set(options.searches.map(query => `${query.origin}-${query.destination}`)).size > 1)
+    throw new Error('A browser session can collect dates for one route only');
   const id = `${stamp().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
   const runDir = path.join(options.output, id);
   await fs.mkdir(runDir, { recursive: true, mode: 0o700 });
   const manifest = { id, startedAt: stamp(), finishedAt: null, source: resolveEntryUrl(options.entryUrl),
     sourceFingerprint: await sourceFingerprint(), browserMode: options.mode,
+    browserDisplay: options.mode === 'background' ? 'virtual' : options.mode === 'headless' ? 'headless' : 'desktop',
+    nativeHeadless: options.mode === 'headless', virtualDisplay: null,
     disableHttp2: Boolean(options.disableHttp2),
     profile: options.profile || path.join(root, '.session',
       options.browser === 'chrome' ? (options.userAgentProfile === 'chrome-compatible' ? 'headless-compatible' : options.mode) : `firefox-${options.mode}`),
-    proxyConfigured: Boolean(options.proxy), browserEngine: options.browser,
+    proxyConfigured: Boolean(options.proxy || process.env.AIRFARE_CHROME_PROXY_SERVER), browserEngine: options.browser,
     browserTransport: options.externalChrome ? 'external-chrome-cdp' : 'playwright-launch',
     networkName: process.env.AIRINDIA_NETWORK_NAME || null, simpleCaptcha: options.simpleCaptcha,
     localCaptchaSolver: options.localCaptchaSolver,
     audioCaptchaSolver: options.audioCaptchaSolver,
     deferredVerification: options.deferVerification,
     interactionDelayMs: options.interactionDelayMs,
-    minIntervalMs: options.minIntervalMs, searches: options.searches, status: 'running' };
+    minIntervalMs: options.minIntervalMs, browserLifecycle: 'per_route', searches: options.searches, status: 'running' };
   await writeJson(path.join(runDir, 'manifest.json'), manifest);
   console.log(`RUN_DIR=${runDir}`);
   const log = async (event, detail) => {
@@ -1165,7 +1407,15 @@ export async function collect(options) {
     console.log(JSON.stringify(record));
   };
   let browserSession;
+  let display;
   try {
+    if (options.mode === 'background') {
+      display = await backgroundDisplay({ prefix: 'AIRINDIA' });
+      options.browserEnv = display.env;
+      options.onBackgroundDisplayClose = () => display.close();
+      manifest.virtualDisplay = display.evidence;
+      await writeJson(path.join(runDir, 'manifest.json'), manifest);
+    }
     browserSession = await launchBrowser(manifest, options);
     manifest.browserVersion = browserSession.browserVersion;
     manifest.processEvidence = browserSession.processEvidence || null;
@@ -1177,7 +1427,7 @@ export async function collect(options) {
     await log('browser_launched', { browserVersion: manifest.browserVersion,
       browserTransport: manifest.browserTransport });
   } catch (error) {
-    const code = 'BROWSER_START_FAILED';
+    const code = error.code || 'BROWSER_START_FAILED';
     await log('browser_failure', { cause: { code, detail: error.message } });
     for (const [index, query] of options.searches.entries()) {
       const directory = path.join(runDir,
@@ -1186,11 +1436,14 @@ export async function collect(options) {
       await writeJson(path.join(directory, 'result.json'), { query, status: 'failed',
         collectedAt: stamp(), fares: [], cause: { code, detail: error.message } });
     }
+    await browserSession?.close().catch(() => {});
+    await display?.close().catch(() => {});
+    if (display) manifest.virtualDisplay = display.evidence;
     manifest.status = 'failed'; manifest.finishedAt = stamp();
     await writeJson(path.join(runDir, 'manifest.json'), manifest);
     return { runDir, manifest };
   }
-  let lastSearchAt = 0;
+  const routeBatchState = { hasResults: false, page: null, lastSubmittedAt: null };
   try {
     for (const [index, query] of options.searches.entries()) {
       const directory = path.join(runDir,
@@ -1198,13 +1451,13 @@ export async function collect(options) {
       await fs.mkdir(directory, { recursive: true, mode: 0o700 });
       let result;
       for (let attempt = 1; attempt <= options.retries + 1; attempt++) {
-        const gap = options.minIntervalMs - (Date.now() - lastSearchAt);
+        const priorSubmission = Date.parse(routeBatchState.lastSubmittedAt || '') || 0;
+        const gap = priorSubmission ? options.minIntervalMs - (Date.now() - priorSubmission) : 0;
         if (gap > 0) await sleep(gap);
-        lastSearchAt = Date.now();
         await log('search_start', { query, attempt });
         try {
           result = await collectAttempt(browserSession.context, query, directory, options, log, attempt,
-            browserSession.cdpUrl);
+            browserSession.cdpUrl, routeBatchState);
         } catch (error) {
           const closed = /Target page, context or browser has been closed|Target crashed/i.test(error.message);
           const cause = { code: closed ? 'BROWSER_CONTEXT_CLOSED' : 'COLLECTOR_UNCAUGHT',
@@ -1233,13 +1486,15 @@ export async function collect(options) {
           await fs.mkdir(skipped, { recursive: true, mode: 0o700 });
           await writeJson(path.join(skipped, 'result.json'), { query: remainingQuery,
             collectedAt: stamp(), status: 'skipped', fares: [],
-            cause: { code: 'BATCH_STOPPED', detail: result.cause.code } });
+            cause: { code: 'BATCH_STOPPED', detail: `Not submitted after ${result.cause.code}` } });
         }
         break;
       }
     }
   } finally {
     await browserSession.close().catch(() => {});
+    await display?.close().catch(() => {});
+    if (display) manifest.virtualDisplay = display.evidence;
   }
   // Close collection before independently verifying the saved evidence.
   for (const [index, query] of options.searches.entries()) {

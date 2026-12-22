@@ -16,7 +16,8 @@ export function chromeExecutable({ platform = process.platform, env = process.en
   ] : platform === 'darwin' ? [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     path.join(os.homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
-  ] : ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/opt/google/chrome/chrome'];
+  ] : ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/opt/google/chrome/chrome',
+    path.join(os.homedir(), '.local', 'bin', 'google-chrome')];
   const found = [...choices, chromiumExecutable].filter(Boolean).find(exists);
   if (!found) throw new Error('Google Chrome or Playwright Chromium was not found. Install one or set AIX_CHROME_PATH.');
   return found;

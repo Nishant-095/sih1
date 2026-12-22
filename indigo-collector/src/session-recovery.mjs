@@ -1,9 +1,10 @@
 import { isIndigoUrl } from './faults.mjs';
 
 export function mayResetIndigoSession({ code, resetUsed, attempt, retries, browserEngine,
-  cdpUrl, launcherOwned }) {
+  cdpUrl, launcherOwned, deferRetry = false }) {
   return ['SESSION_EXPIRED', 'SESSION_INVALID'].includes(code) && !resetUsed &&
-    attempt < retries && browserEngine === 'chromium' && (!cdpUrl || launcherOwned);
+    (attempt < retries || (deferRetry && attempt === retries)) &&
+    browserEngine === 'chromium' && (!cdpUrl || launcherOwned);
 }
 
 export async function resetIndigoSiteSession(context, page, network) {

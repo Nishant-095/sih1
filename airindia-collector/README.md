@@ -2,7 +2,7 @@
 
 A local, direct Air India flight fare collector. It opens the real Air India website in a rendered browser, searches the route and travel date you choose, and saves the displayed flight cards together with the matching airline response. The desk shows a fare only when those two sources agree. A failed or blocked search saves its cause and page evidence; it never becomes a made-up fare or a “sold out” claim.
 
-The interface matches the IndiGo and Akasa desks: DGCA Category I route shortcuts plus custom airport pairs, T+1 / T+5 / T+9 / T+15 / T+30 / T+45 dates, live steps for each search, all verified flights and their price breakdowns, source links, saved runs, and a button to retry one failed route/date. The dashboard runs at **http://127.0.0.1:8789/** and binds only to your computer.
+The interface matches the IndiGo and Akasa desks: DGCA Category I route shortcuts plus custom airport pairs, T+1 / T+7 / T+15 / T+30 / T+45 dates, live steps for each search, all verified flights and their price breakdowns, source links, saved runs, and a button to retry one failed route/date. The dashboard runs at **http://127.0.0.1:8789/** and binds only to your computer.
 
 ## Verified live result
 
@@ -121,6 +121,19 @@ node src/verify.mjs web-runs/RUN_ID
 
 The verifier requires recorded airline-response provenance by default. To inspect older saved runs that predate that evidence, use `node src/verify.mjs --allow-legacy web-runs/RUN_ID`. The report marks those searches with `provenanceVerified: false`; legacy verification cannot establish the missing response provenance.
 
+Connections that combine cabins are saved as `cabin: "mixed"`, with the cabin,
+flight and airports of each leg in `segmentCabins`. They verify only when the
+matching page price explicitly shows **Mixed Classes**. A hidden template label
+does not count, and hidden cabin cards cannot supply the minimum price. Uniform-cabin
+fares keep their existing cabin field, and unknown or incomplete segment availability
+still fails verification. Legacy records may omit the newer cabin metadata; version 2
+records and all cabin fields already present in a record remain exact comparisons.
+
+If a full-page screenshot fails, the collector makes one five-second viewport
+capture attempt while retaining the complete saved HTML. A search with missing
+result HTML or screenshot fails as `EVIDENCE_CAPTURE_FAILED`, including when
+verification is deferred to the combined dashboard.
+
 ## Using the desk
 
 The generic entry is `https://www.airindia.com/`. To use the exact entry verified
@@ -137,16 +150,19 @@ On this Linux machine, the default headless Chrome mode uses a dedicated Chrome
 process with native `--headless` and a compatible user agent for the installed
 Chrome version. Direct headless dashboard searches disable HTTP/2 and use a
 separate collector-owned profile for each search; old persistent profiles are
-not deleted or copied. Generated dashboard profiles remain under
-`.session/dashboard-headless/` and can use significant disk space; they can be
-removed when no dashboard searches are running. The dashboard also offers visible Chrome. The 28 October
+not deleted or copied. Each generated profile under `.session/dashboard-headless/`
+is removed after its worker exits and its saved result has been checked. A live
+process using the profile prevents deletion. Fare evidence and reusable headed
+or proxy sessions are retained. Old generated profiles from earlier versions can
+be removed once their jobs and browser processes have stopped. The dashboard also offers visible Chrome. The 28 October
 headless sample is described in [the validation report](docs/headless-validation-2026-10-28.md).
 
 1. Enter one route per line, such as `DEL-BOM`, or use the route shortcuts. The city-pair shortcuts are research presets; the collector still checks the selected airline’s exact airport availability.
-2. Select one or more of the six offered future travel dates and choose headless or visible Chrome. Headless is the default.
-3. Start the run. Each route/date has its own progress bar, stage log, status, and saved evidence. The desk supports up to 54 searches per batch, spaces starts by at least 20 seconds, and stops queued requests after access denial.
-4. For a completed search, inspect every captured flight, displayed total, base, taxes and fees, separate unitemized amount, airline response total, page screenshot, saved page, and saved airline response. A failed search has no fare; its card shows the cause and any available failure page.
-5. Use **Retry this search** on an eligible failed card, or **Retry unfinished searches** to retry eligible failed, skipped, or interrupted searches together. The original future travel dates are retained; each retry creates a new saved run, and the prior results and evidence stay saved. Wait until Air India access is available before retrying. Runs with a recorded access denial or challenge cannot be retried.
+2. Select one or more of the five offered future travel dates and choose headed, native headless, or background Chrome on an owned Xvfb display. Headless is the default.
+3. Start the run. Each route uses one browser session for its selected dates. After the first result, later dates use the results page's Modify control; the homepage is not reopened between dates. Date submissions are at least 10 seconds apart by default (`--min-interval-ms` controls that gap in direct collection), independently of the spacing between route-browser launches.
+4. Each route/date has its own progress, status, saved page, screenshot, airline response, and result directory. The batch supports up to 54 searches, stops the route and queued work after access denial, and records later dates as unsubmitted with no browser attempt or fare evidence.
+5. For a completed search, inspect every captured flight, displayed total, base, taxes and fees, separate unitemized amount, airline response total, page screenshot, saved page, and saved airline response. A failed search has no fare; its card shows the cause and any available failure page.
+6. Use **Retry this search** on an eligible failed card, or **Retry unfinished searches** to retry eligible failed, skipped, or interrupted searches together. The original future travel dates are retained; each retry creates a new saved run, and the prior results and evidence stay saved. Wait until Air India access is available before retrying. Runs with a recorded access denial or challenge cannot be retried.
 
 For a direct command on Ubuntu:
 
@@ -191,3 +207,13 @@ Each search records its route, travel date, collection timestamp, flight, price 
 Console/API jobs share browser slots with the other airline collectors installed on this computer. Below 8 GiB RAM, all three can accept jobs at the same time, but browser searches run one at a time and queued jobs display a waiting notice. At 8 GiB or more, at most three workers run across the collectors. Completed workers release admission; surviving workers retain their slot after a server crash. This prevents simultaneous browser pressure, not airline network errors or access challenges. Direct command-line collection is outside this console scheduler.
 
 Fresh visible-Chrome DEL–BOM collection on 1 October 2026 for 6 October captured 24 verified fares. DEL–BLR for 15 November stopped at CAPTCHA: the audio helper returned audio_unrecognized. Headless live collection has not been verified in this test session; the configured access-check helper runs only with visible Chrome. Do not claim both modes are proven or that challenges are always solvable.
+
+## Virtual display (Linux)
+
+Choose **Virtual display (Linux)** in the collector web panel, or pass `--background` to the collector command:
+
+```sh
+npm run collect -- --background --search DEL:BOM:2026-12-18
+```
+
+Use a future travel date. This mode runs a headed browser on its own Xvfb display and closes the browser before closing that display. It does not use your desktop display. Install Xvfb or set `AIRFARE_XVFB_PATH` to its executable; the mode reports an error when Xvfb is unavailable or the host is not Linux. Native headless (`--headless`) and visible headed modes remain available. A virtual display does not guarantee airline acceptance or hardware GPU acceleration.

@@ -20,6 +20,25 @@ try {
   await page.locator('#main h1').waitFor({timeout:15000});
   if(await page.locator('#sidebar').getByText('Source governance',{exact:true}).count())throw new Error('Removed governance navigation is still visible');
   if(await page.locator('#main').getByText('Connection needs attention.',{exact:true}).count())throw new Error('Data did not load for '+section);
+  if(section==='scheduler'){
+   const {schedules}=await page.evaluate(async()=>await(await fetch('/api/v1/schedules/')).json());
+   for(const schedule of schedules){
+    const card=page.locator('.schedule-row').filter({hasText:'Schedule #'+schedule.id+' ·'});
+    if(await card.count()!==1)throw new Error('Schedule identifier is missing or ambiguous: '+schedule.id);
+    if(schedule.browser_mode==='headed'&&!(await card.textContent()).includes('Visible browser'))throw new Error('Visible schedule mode is unclear');
+   }
+   const deletionId=process.env.PANEL_TEST_DELETE_SCHEDULE;
+   if(deletionId){
+    const button=page.locator(`[data-action="delete-schedule"][data-id="${deletionId}"]`);
+    page.once('dialog',dialog=>dialog.dismiss());await button.click();
+    if(await button.count()!==1)throw new Error('Cancelling schedule deletion removed the row');
+    page.once('dialog',dialog=>dialog.accept());
+    const [response]=await Promise.all([page.waitForResponse(r=>r.request().method()==='DELETE'&&r.url().endsWith('/schedules/'+deletionId+'/')),button.click()]);
+    if(!response.ok())throw new Error('Schedule deletion failed: '+response.status());
+    await button.waitFor({state:'detached'});
+   }
+   await page.screenshot({path:path.join(out,'scheduler-desktop.png'),fullPage:true});
+  }
   if(['overview','heatmap','index','backtest','sources'].includes(section))await page.screenshot({path:path.join(out,section+'-desktop.png'),fullPage:true});
   console.log(section+': rendered');
  }
@@ -47,6 +66,9 @@ try {
  await page.locator('#sidebar a[data-nav=quotes]').click();await page.locator('#main h1').waitFor();
  await page.screenshot({path:path.join(out,'quotes-mobile.png'),fullPage:true});
  if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))problems.push('Quotes mobile overflows horizontally');
+ await page.goto(base+'/workspace/scheduler/');await page.locator('#main h1').waitFor();
+ await page.screenshot({path:path.join(out,'scheduler-mobile.png'),fullPage:true});
+ if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))problems.push('Scheduler mobile overflows horizontally');
  await context.close();
 } finally {await browser.close();}
 await fs.writeFile(path.join(out,'report.json'),JSON.stringify({problems},null,2));

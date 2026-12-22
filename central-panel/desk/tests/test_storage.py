@@ -51,6 +51,18 @@ class ArchiveTests(TransactionTestCase):
             self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), item['sha256'])
             self.assertEqual((output / name).stat().st_mode & 0o777, 0o600)
 
+    def test_archive_csv_escapes_formula_text_and_preserves_numeric_values(self):
+        with sqlite3.connect(self.database) as db:
+            db.execute('UPDATE desk_quote SET flight = ?', ('=HYPERLINK("https://example.invalid","fare")',))
+        output = self.root / 'formula-archive'
+
+        archive_database(self.database, output)
+
+        with (output / 'observations.csv').open() as handle:
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row['flight'], "'=HYPERLINK(\"https://example.invalid\",\"fare\")")
+        self.assertEqual(row['displayed_total'], '1234')
+
     def test_existing_output_is_never_overwritten(self):
         output = self.root / 'archive'; output.mkdir()
         sentinel = output / 'important.txt'; sentinel.write_text('preserve')

@@ -2,15 +2,42 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from desk.models import Source, Route, Run, Task, Audit
 from .catalog import CITIES, WINDOWS
 
 DENIAL = {'ACCESS_DENIED', 'CAPTCHA', 'RATE_LIMITED', 'SESSION_EXPIRED', 'SESSION_INVALID',
-    'VERIFICATION_SERVICE_UNAVAILABLE'}
-TRANSIENT = {'SITE_NETWORK_FAILURE', 'SITE_UNAVAILABLE', 'LOADING_TIMEOUT', 'RESULTS_TIMEOUT',
-    'NAVIGATION_TIMEOUT', 'BROWSER_START_FAILED', 'WORKER_ERROR', 'WORKER_LAUNCH_FAILED', 'SERVER_INTERRUPTED'}
+    'VERIFICATION_SERVICE_UNAVAILABLE', 'PROXY_CONNECTION_FAILED',
+    'PROXY_EGRESS_UNVERIFIED', 'PROXY_EXIT_CHANGED'}
+TRANSIENT = {'SITE_NETWORK_FAILURE', 'SITE_UNAVAILABLE', 'TIMEOUT', 'LOADING_TIMEOUT', 'RESULTS_TIMEOUT',
+    'NAVIGATION_TIMEOUT', 'BROWSER_START_FAILED', 'WORKER_ERROR', 'WORKER_LAUNCH_FAILED', 'SERVER_INTERRUPTED',
+    'RESULTS_NOT_RENDERED', 'SITE_INCOMPLETE', 'EVIDENCE_CAPTURE_FAILED', 'MARKETS_UNAVAILABLE',
+    'CALENDAR_NAVIGATION_FAILED', 'AIRPORT_PICKER_UNAVAILABLE', 'SESSION_NOT_READY',
+    'BOOKING_WIDGET_UNAVAILABLE', 'BROWSER_DISCONNECTED', 'RESULTS_UNVERIFIED',
+    'FORM_UNCONFIRMED', 'WORKER_RESULT_UNAVAILABLE', 'WORKER_DID_NOT_SAVE_RUN', 'SEARCH_ERROR', 'SEARCH_FAILED'}
 TERMINAL_TASK = {'ok', 'empty', 'failed', 'blocked', 'skipped', 'interrupted', 'cancelled'}
+
+
+def local_midnight(now=None):
+    return timezone.localtime(now or timezone.now()).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def travel_date_valid(task, now=None):
+    """Allow active overnight runs started before midnight IST to finish T+1 searches."""
+    midnight = local_midnight(now)
+    today = midnight.date()
+    if task.travel_date > today:
+        return True
+    return task.travel_date == today and task.run.created_at < midnight
+
+
+def travel_date_active_q(now=None, prefix=''):
+    midnight = local_midnight(now)
+    today = midnight.date()
+    return Q(**{f'{prefix}travel_date__gt': today}) | (
+        Q(**{f'{prefix}travel_date': today}) & Q(**{f'{prefix}run__created_at__lt': midnight})
+    )
 
 
 def integer(value, name, low, high):
@@ -64,7 +91,7 @@ def validate_plan(data):
         'concurrency': integer(data.get('concurrency', 1), 'Workers', 1, 3),
         'auto_retry': data.get('auto_retry', True) is True,
         'max_attempts': integer(data.get('max_attempts', 2), 'Maximum recheck attempts', 1, 3),
-        'retry_delay': integer(data.get('retry_delay', 120), 'Recheck delay', 60, 86400)}
+        'retry_delay': integer(data.get('retry_delay', 300), 'Recheck delay', 60, 86400)}
 
 
 @transaction.atomic
@@ -101,7 +128,15 @@ def retry_run(source_run, actor=None, task_id=None):
         and t.cause_code in TRANSIENT and not t.source.paused_reason and t.source.live_enabled]
     if not selected:
         raise ValueError('No eligible transient failures with future travel dates. Paused collectors can be resumed on their collector pages.')
-    run = Run.objects.create(name=f'Recheck · {source_run.name}'[:140], plan=source_run.plan,
+    plan = {key:value for key,value in source_run.plan.items()
+        if key not in ['dispatch_seed','dispatch_policy','dispatch_transitions','wave_size',
+            'agent_limit','airline_rotation_order']}
+    plan.update(sources=list(dict.fromkeys(t.source_id for t in selected)),
+        routes=list(dict.fromkeys(f'{t.route.origin}-{t.route.destination}' for t in selected)),
+        windows=sorted({t.window for t in selected}),
+        exact_queries=[{'source':t.source_id,'origin':t.route.origin,'destination':t.route.destination,
+            'travelDate':str(t.travel_date),'window':t.window,'original_task_id':t.pk} for t in selected])
+    run = Run.objects.create(name=f'Recheck · {source_run.name}'[:140], plan=plan,
         retry_of=source_run, created_by=actor, browser_mode=source_run.browser_mode,
         concurrency=source_run.concurrency, auto_retry=source_run.auto_retry,
         max_attempts=source_run.max_attempts, retry_delay=source_run.retry_delay)

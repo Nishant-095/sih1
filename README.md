@@ -48,7 +48,7 @@ This repository is public, so cloning it does not require GitHub credentials.
 Install Git for your operating system, then run:
 
 ```sh
-git clone https://github.com/nayan456123/airline-fare-collectors.git
+git clone https://github.com/Nishant-095/sih1.git
 ```
 
 Each collector has its own dependencies, local data folders, and server. Open

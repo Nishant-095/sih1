@@ -15,13 +15,22 @@ from desk.models import Run, Task, Source, Route, Benchmark, Basket, BasketWeigh
 from .normalization import collected_time, ingest_verified, money, clean_outliers
 from .planning import integer
 from .evidence import runtime_evidence
+from .evidence_archive import compress_task_evidence_paths
 
 
 def historical_directories(source):
     root = settings.REPO_ROOT / source.adapter
     if source.slug == 'indigo':
-        return sorted({p.parent for folder in ['runs', 'web-runs', 'evidence'] for p in (root / folder).glob('**/manifest.json')})
-    return sorted({p.parent for folder in ['runs', 'web-runs'] for p in (root / folder).glob('**/result.json')})
+        return sorted({
+            p.parent for folder in ['runs', 'web-runs', 'evidence']
+            for pattern in ('**/manifest.json', '**/manifest.json.zst')
+            for p in (root / folder).glob(pattern)
+        })
+    return sorted({
+        p.parent for folder in ['runs', 'web-runs']
+        for pattern in ('**/result.json', '**/result.json.zst')
+        for p in (root / folder).glob(pattern)
+    })
 
 
 def import_saved(source, limit=None):
@@ -94,6 +103,9 @@ def import_saved(source, limit=None):
                 task.status = 'failed'; task.evidence_verified = False
                 task.cause_code = 'NORMALIZATION_FAILED'; task.cause_detail = str(error); task.save()
     clean_outliers(Quote.objects.filter(source=source))
+    existing_dirs = [d for d in dirs if Path(d).is_dir()]
+    if existing_dirs:
+        compress_task_evidence_paths(existing_dirs, include_parent_meta=True, level=9)
     return summary
 
 

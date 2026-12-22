@@ -25,7 +25,8 @@ async function readExitIp(page) {
 
 export async function probeProxyExit(entry, opts) {
   const engine = opts.browserEngine === 'firefox' ? firefox : chromium;
-  const launch = { headless: true, proxy: entry.proxy };
+  const launch = { headless: true, proxy: entry.proxy,
+    args: opts.browserEngine === 'firefox' ? [] : ['--disable-setuid-sandbox'] };
   if (opts.chromePath) launch.executablePath = opts.chromePath;
   if (opts.chromeHttp1) launch.args = ['--disable-http2'];
   let browser;

@@ -10,3 +10,9 @@
 .surface{min-width:0}.panel-head{flex-wrap:wrap}.panel-head>.page-actions{flex-wrap:wrap}.table-wrap{max-width:100%}.toast{visibility:hidden;opacity:0;pointer-events:none}.toast.show{visibility:visible;opacity:1}
 
 .evidence-image{display:block;width:100%;height:auto;border:1px solid var(--edge);margin:14px 0 24px;background:#111}
+
+.schedule-buttons{display:flex;flex-wrap:wrap;gap:8px}
+/* Fieldset legends must finish before the control grid begins. */
+fieldset{min-inline-size:0}.form-row{clear:both;min-width:0}.form-row>label{min-width:0}
+
+.collector-card > small.muted { display: block; margin-top: .75rem; }

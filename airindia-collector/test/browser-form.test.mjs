@@ -116,7 +116,7 @@ test('selects exact airports through observed autocomplete options and rejects r
         await route.abort();
       }
     });
-    await page.setContent(`<main class="ai-booking-widget--desktop ai-booking-widget--homepage">
+    await page.setContent(`<main class="ai-booking-widget ai-booking-widget--desktop ai-booking-widget--homepage">
       <div class="ai-origin-destination__field-container" aria-label="Select origin airport">
         <input role="combobox" aria-label="Select origin airport" autocomplete="off">
         <div class="ai-origin-destination__bottom-label">From</div>
@@ -293,7 +293,7 @@ test('selects the observed departure date through the Depart child and rejects a
         await route.abort();
       }
     });
-    await page.setContent(`<main class="ai-booking-widget--desktop ai-booking-widget--homepage">
+    await page.setContent(`<main class="ai-booking-widget ai-booking-widget--desktop ai-booking-widget--homepage">
       <button aria-label="Open date picker"><span class="ai-booking-widget__date-field">Depart<br>31 Oct 2026</span><span>Add Return</span></button>
       <label>One Way<input type="radio" value="one-way" checked></label>
     </main>
@@ -341,7 +341,7 @@ test('selects the observed departure date through the Depart child and rejects a
   }
 });
 
-test('accepts an auto-committed one-way date only after the homepage confirms it, while retaining explicit Confirm support', {
+test('accepts an auto-committed one-way date only after the booking form confirms it, while retaining explicit Confirm support', {
   skip: !executablePath && 'Set AIRINDIA_TEST_CHROME_PATH to run the optional Chromium form test'
 }, async () => {
   const browser = await chromium.launch({ headless: true, executablePath });
@@ -358,7 +358,7 @@ test('accepts an auto-committed one-way date only after the homepage confirms it
     });
 
     const fixture = ({ committedDate = '10/31/2026', autoClose = true, showConfirm = false } = {}) => `
-      <main class="ai-booking-widget--desktop ai-booking-widget--homepage">
+      <main class="ai-booking-widget">
         <button aria-label="Open date picker"><span class="ai-booking-widget__date-field">Depart<br>30 Oct 2026</span><span>Add Return</span></button>
         <label>One Way<input type="radio" value="one-way" checked></label>
       </main>
@@ -421,6 +421,89 @@ test('accepts an auto-committed one-way date only after the homepage confirms it
     await assert.rejects(selectDate(uncommittedPage, '2026-10-31'), error => error.code === 'FORM_UNCONFIRMED');
 
     assert.deepEqual(nonLocalRequests, [], 'all calendar interaction must remain local');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('selectAirport and confirmBookingForm work when field containers omit aria-label and on results Modify widgets', {
+  skip: !executablePath && 'Set AIRINDIA_TEST_CHROME_PATH to run the optional Chromium form test'
+}, async () => {
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const page = await browser.newPage();
+    const nonLocalRequests = [];
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.protocol === 'about:' || url.protocol === 'data:') await route.continue();
+      else {
+        nonLocalRequests.push(url.href);
+        await route.abort();
+      }
+    });
+
+    await page.setContent(`<main class="ai-booking-widget ai-booking-widget--desktop ai-booking-widget--homepage">
+      <div class="ai-origin-destination__field ai-origin-destination__field--origin">
+        <div class="ai-origin-destination__field-container">
+          <input role="combobox" aria-label="Select origin airport" aria-expanded="false" autocomplete="off">
+          <div class="ai-origin-destination__bottom-label">Origin</div>
+        </div>
+      </div>
+      <div class="ai-origin-destination__field ai-origin-destination__field--destination">
+        <div class="ai-origin-destination__field-container">
+          <input role="combobox" aria-label="Select destination airport" aria-expanded="false" autocomplete="off">
+          <div class="ai-origin-destination__bottom-label">Destination</div>
+        </div>
+      </div>
+      <button aria-label="Open date picker">Depart 05 Dec 2026 Add Return</button>
+      <label>One Way<input type="radio" value="one-way" checked></label>
+    </main>
+    <div role="listbox" class="ai-autocomplete-panel" style="display:none"></div>
+    <script>
+      const listbox = document.querySelector('[role="listbox"]');
+      let activeInput = null;
+      document.addEventListener('input', event => {
+        if (!event.target.matches('input[role="combobox"]')) return;
+        activeInput = event.target;
+        const code = event.target.value.trim().toUpperCase();
+        const city = code === 'BLR' ? 'Bengaluru' : code === 'HYD' ? 'Hyderabad' : '';
+        if (!city) { listbox.style.display = 'none'; return; }
+        activeInput.setAttribute('aria-expanded', 'true');
+        listbox.innerHTML = '<mat-option role="option"><div class="ai-autocomplete-option__airport-code">' +
+          code + '</div><div class="ai-autocomplete-option__city">' + city + '</div></mat-option>';
+        listbox.style.display = 'block';
+      });
+      listbox.addEventListener('click', event => {
+        const option = event.target.closest('mat-option[role="option"]');
+        if (!option || !activeInput) return;
+        const code = option.querySelector('.ai-autocomplete-option__airport-code').textContent.trim();
+        const city = option.querySelector('.ai-autocomplete-option__city').textContent.trim();
+        const field = activeInput.closest('.ai-origin-destination__field-container');
+        activeInput.value = code;
+        activeInput.setAttribute('aria-expanded', 'false');
+        field.querySelector('.ai-origin-destination__bottom-label').textContent = city;
+        listbox.style.display = 'none';
+      });
+    </script>`);
+
+    const originSelection = await selectAirport(page, 'FROM', 'BLR');
+    const destinationSelection = await selectAirport(page, 'TO', 'HYD');
+    assert.deepEqual(originSelection, { code: 'BLR', city: 'Bengaluru' });
+    assert.deepEqual(destinationSelection, { code: 'HYD', city: 'Hyderabad' });
+    await confirmBookingForm(page, { origin: 'BLR', destination: 'HYD', travelDate: '2026-12-05' }, {
+      airportSelections: { origin: originSelection, destination: destinationSelection }
+    });
+
+    // Results-page Modify widget omits --homepage and may have no recent chips.
+    await page.evaluate(() => {
+      document.querySelector('main').classList.remove('ai-booking-widget--homepage');
+    });
+    await confirmBookingForm(page, { origin: 'BLR', destination: 'HYD', travelDate: '2026-12-05' });
+    await assert.rejects(
+      confirmBookingForm(page, { origin: 'BLR', destination: 'BOM', travelDate: '2026-12-05' }),
+      error => error.code === 'FORM_UNCONFIRMED'
+    );
+    assert.deepEqual(nonLocalRequests, [], 'all fixture interaction must remain local');
   } finally {
     await browser.close();
   }

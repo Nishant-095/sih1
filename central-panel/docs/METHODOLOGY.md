@@ -54,7 +54,18 @@ Heatmaps and lead-time curves use historical pooled geometric mean fares.
 Route elasticity is the descriptive OLS slope of log fare against log days
 before travel. It is not a causal estimate; collection dates, flights, source
 mix and cabin coverage can differ. Other cabins remain in the data but are
-excluded from the Economy index.
+excluded from the Economy index. A generic `Displayed starting fare` label is
+also excluded from cabin-specific comparisons: a search may combine multiple
+fare products, so that label does not establish an Economy cabin.
+IndiGo's response `FareClass` and the displayed Economy/Business page labels
+can jointly prove the cabin for a saved generic fare. The historical
+`repair_indigo_cabins` command uses both saved artifacts and their recorded
+hashes; it defaults to a read-only report and requires `--apply` to update a
+quote. Older compact rows without cabin cards can also be resolved when their
+exact journey, flight, starting price and product match an unambiguous explicit
+response `FareClass`. A conflicting page cabin label is never overridden.
+Missing or conflicting evidence stays generic and excluded. Confirmed
+Business quotes remain separate from the Economy index.
 
 ## Backtest
 

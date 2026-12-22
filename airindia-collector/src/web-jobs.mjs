@@ -6,13 +6,14 @@ import { EventEmitter } from 'node:events';
 import { tryBrowserLease } from './browser-admission.mjs';
 import { verifySearch } from './verify.mjs';
 import { resolveEntryUrl } from './entry-url.mjs';
+import { removeFinishedProfile } from './profile-cleanup.mjs';
 
 export const STAGES = Object.freeze([
-  'browser_ready', 'homepage_loaded', 'airports_ready', 'form_confirmed',
+  'browser_ready', 'homepage_loaded', 'results_edit_ready', 'airports_ready', 'form_confirmed',
   'search_submitted', 'audio_captcha_solver', 'results_rendered', 'airline_response_verified',
   'fare_verified', 'complete'
 ]);
-export const OFFSETS = Object.freeze([1, 5, 9, 15, 30, 45]);
+export const OFFSETS = Object.freeze([1, 7, 15, 30, 45]);
 const DENIAL = new Set(['ACCESS_DENIED', 'CAPTCHA', 'RATE_LIMITED', 'SESSION_EXPIRED', 'SESSION_INVALID']);
 const MAX_TASKS = 54;
 const MAX_WORKERS = 3;
@@ -55,8 +56,8 @@ export function validatePlan(input, at = new Date()) {
   if (routes.length * offsets.length > MAX_TASKS)
     throw inputError(`This batch is limited to ${MAX_TASKS} searches.`);
   const browserMode = input.browserMode ?? 'headless';
-  if (!['headed', 'headless'].includes(browserMode))
-    throw inputError('Browser mode must be headed or headless.');
+  if (!['headed', 'headless', 'background'].includes(browserMode))
+    throw inputError('Browser mode must be headed, headless, or background.');
   const audioCaptchaSolver = input.audioCaptchaSolver === true;
   if (audioCaptchaSolver && browserMode !== 'headed')
     throw inputError('The optional free audio helper requires visible Chrome.');
@@ -80,15 +81,23 @@ const publicTask = task => ({
 });
 
 export class JobManager extends EventEmitter {
-  constructor({ root, packageRoot, minLaunchGapMs = 20000, spawnWorker = spawn,
-    verifySavedSearch = verifySearch } = {}) {
+  constructor({ root, packageRoot, minLaunchGapMs = 20000, searchRetries = 1, spawnWorker = spawn,
+    verifySavedSearch = verifySearch, discardProfile = removeFinishedProfile,
+    routeBatches = true, dateSearchIntervalMs = 10000 } = {}) {
     super();
     this.root = path.resolve(root);
     this.packageRoot = path.resolve(packageRoot);
     this.minLaunchGapMs = minLaunchGapMs;
+    if (!Number.isInteger(dateSearchIntervalMs) || dateSearchIntervalMs < 1000)
+      throw new Error('dateSearchIntervalMs must be an integer of at least 1000.');
+    this.routeBatches = routeBatches !== false;
+    this.dateSearchIntervalMs = dateSearchIntervalMs;
+    if (![0, 1].includes(searchRetries)) throw new Error('searchRetries must be 0 or 1.');
+    this.searchRetries = searchRetries;
     this.spawnWorker = spawnWorker;
     this.browserAdmission = spawnWorker === spawn;
     this.verifySavedSearch = verifySavedSearch;
+    this.discardProfile = discardProfile;
     this.jobs = new Map();
     this.activeJob = null;
     this.children = new Map();
@@ -107,6 +116,8 @@ export class JobManager extends EventEmitter {
       requestedConcurrency: job.requestedConcurrency,
       resourceNote: job.resourceNote,
       browserMode: job.browserMode,
+      browserLifecycle: this.routeBatches ? 'per_route' : 'per_search',
+      dateSearchIntervalMs: this.routeBatches ? this.dateSearchIntervalMs : null,
       browserTransport: job.browserTransport,
       disableHttp2: job.disableHttp2,
       entryUrl: job.entryUrl,
@@ -332,26 +343,34 @@ export class JobManager extends EventEmitter {
       await this.stop(job, record.cause.code, task.id);
   }
 
-  consumeLine(job, task, line) {
+  consumeLine(job, task, line, batchTasks = [task]) {
     if (line.startsWith('RUN_DIR=')) {
       const candidate = path.resolve(line.slice(8).trim());
       const expected = path.join(job.root, `agent-${task.worker}`);
-      if (candidate.startsWith(expected + path.sep)) task.runRoot = candidate;
+      if (candidate.startsWith(expected + path.sep))
+        for (const member of batchTasks) member.runRoot = candidate;
       return;
     }
     if (!line.startsWith('{')) return;
     try {
       const record = JSON.parse(line);
-      task.eventChain = (task.eventChain || Promise.resolve())
-        .then(() => this.event(job, task, record)).catch(error => this.emit('error', error));
+      const target = batchTasks.find(member => member.travelDate === record.query?.travelDate) || task;
+      target.eventChain = (target.eventChain || Promise.resolve())
+        .then(() => this.event(job, target, record)).catch(error => this.emit('error', error));
     }
     catch { /* Chrome startup output is not collector JSON. */ }
   }
 
   launch(job, task, worker, lease = null) {
-    task.worker = worker;
-    task.status = 'running';
-    task.startedAt = new Date().toISOString();
+    const batchTasks = this.routeBatches ? job.tasks.filter(member => member.status === 'queued' &&
+      member.origin === task.origin && member.destination === task.destination)
+      .sort((left, right) => left.travelDate.localeCompare(right.travelDate)) : [task];
+    for (const [index, member] of batchTasks.entries()) {
+      member.worker = worker;
+      member.status = 'running';
+      member.startedAt = new Date().toISOString();
+      member.batchIndex = index + 1;
+    }
     const output = path.join(job.root, `agent-${worker}`);
     const profileMode = job.browserMode;
     const headlessDirect = profileMode === 'headless' && !process.env.AIRINDIA_PROXY_SERVER;
@@ -360,32 +379,36 @@ export class JobManager extends EventEmitter {
       worker === 1 && profileMode === 'headed' &&
       !process.env.AIRINDIA_PROXY_SERVER ?
       path.join(this.packageRoot, '.session', 'headed') :
+      worker === 1 && profileMode === 'background' &&
+      !process.env.AIRINDIA_PROXY_SERVER ?
+      path.join(this.packageRoot, '.session', 'background') :
       path.join(this.packageRoot, '.session', 'web-agents',
         profileMode === 'headless' && !process.env.AIRINDIA_PROXY_SERVER ? 'headless-compatible' : profileMode, `agent-${worker}`);
-    const args = [path.join(this.packageRoot, 'src', 'collect.mjs'),
-      '--search', `${task.origin}:${task.destination}:${task.travelDate}`,
-      '--entry-url', job.entryUrl,
+    const args = [path.join(this.packageRoot, 'src', 'collect.mjs')];
+    for (const member of batchTasks) args.push('--search',
+      `${member.origin}:${member.destination}:${member.travelDate}`);
+    args.push('--entry-url', job.entryUrl,
       '--output', output, '--profile', profile, '--interaction-delay-ms', '1800',
-      '--min-interval-ms', '20000', '--retries', '1',
+      '--min-interval-ms', String(this.routeBatches ? this.dateSearchIntervalMs : Math.max(10000, this.minLaunchGapMs)), '--retries', String(this.searchRetries),
       '--defer-verification',
-      job.browserMode === 'headless' ? '--headless' : '--headed'];
+      job.browserMode === 'headless' ? '--headless' : job.browserMode === 'background' ? '--background' : '--headed');
     if (job.disableHttp2) args.push('--disable-http2');
     if (process.env.AIRINDIA_PROXY_SERVER) args.push('--proxy', process.env.AIRINDIA_PROXY_SERVER);
-    if (job.browserMode === 'headed' && !process.env.AIRINDIA_PROXY_SERVER) {
+    if (['headed', 'background'].includes(job.browserMode) && !process.env.AIRINDIA_PROXY_SERVER) {
       args.push('--external-chrome');
     }
     if (job.audioCaptchaSolver) args.push('--audio-captcha-solver');
     const child = this.spawnWorker(process.execPath, args, { cwd: this.packageRoot,
       env: { ...process.env, ...(job.audioSolverPython ? { AIRINDIA_SOLVER_PYTHON: job.audioSolverPython } : {}) },
       stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-    this.children.set(task.id, child);
+    for (const member of batchTasks) this.children.set(member.id, child);
     void lease?.attach(child.pid).catch(failure => this.emit('error', failure));
     let buffer = '';
     child.stdout?.on('data', data => {
       buffer += data.toString();
       const lines = buffer.split('\n');
       buffer = lines.pop();
-      for (const line of lines) this.consumeLine(job, task, line.trim());
+      for (const line of lines) this.consumeLine(job, task, line.trim(), batchTasks);
     });
     child.stderr?.on('data', data => {
       const message = data.toString().trim().slice(0, 500);
@@ -399,8 +422,8 @@ export class JobManager extends EventEmitter {
     const finish = (code, signal, error) => {
       if (finishStarted) return;
       finishStarted = true;
-      if (buffer.trim()) this.consumeLine(job, task, buffer.trim());
-      const pending = this.finish(job, task, code, signal, error)
+      if (buffer.trim()) this.consumeLine(job, task, buffer.trim(), batchTasks);
+      const pending = Promise.all(batchTasks.map(member => this.finish(job, member, code, signal, error)))
         .catch(failure => this.emit('error', failure))
         .finally(async () => { await lease?.release(); this.pendingFinishes.delete(pending); });
       this.pendingFinishes.add(pending);
@@ -434,7 +457,7 @@ export class JobManager extends EventEmitter {
     if (task.runRoot) {
       try {
         const dir = path.join(task.runRoot,
-          `01-${task.origin}-${task.destination}-${task.travelDate}`);
+          `${String(task.batchIndex || 1).padStart(2, '0')}-${task.origin}-${task.destination}-${task.travelDate}`);
         const result = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8'));
         const report = result.status === 'ok' ? await this.verifyWhenIdle(dir) :
           { ok: false, errors: [result.cause?.code || `Search status ${result.status}`] };
@@ -451,6 +474,20 @@ export class JobManager extends EventEmitter {
           bookingResponse: result.evidence?.bookingResponse || null,
           attempt: result.attempt || null
         };
+        if (result.status === 'skipped') {
+          task.stage = null;
+          task.attempt = 0;
+          task.runRoot = null;
+          task.worker = null;
+          task.startedAt = null;
+          task.fares = [];
+          task.evidenceVerified = false;
+          task.evidenceErrors = [];
+          task.coverage = null;
+          task.expectedJourneys = null;
+          task.observedFareCount = 0;
+          task.failureEvidence = null;
+        }
         if (report.ok && result.status === 'ok')
           task.fares = result.fares.map(fare => ({ ...fare,
             collectedAt: result.collectedAt,
@@ -459,7 +496,7 @@ export class JobManager extends EventEmitter {
             response: result.evidence.airlineResponse
           }));
         if (task.status === 'running') task.status = report.ok ? 'ok' :
-          result.status === 'blocked' || result.status === 'partial' ? result.status : 'failed';
+          ['blocked', 'partial', 'skipped', 'failed'].includes(result.status) ? result.status : 'failed';
         if (result.status === 'ok' && !report.ok) task.cause = { code: 'EVIDENCE_UNVERIFIED',
           detail: report.errors.join('; ').slice(0, 700) };
       } catch (failure) {
@@ -474,6 +511,15 @@ export class JobManager extends EventEmitter {
     }
     if (!task.cause && code !== 0 && task.status !== 'ok')
       task.cause = { code: 'WORKER_EXIT', detail: `Exit ${code ?? signal ?? 'unknown'}` };
+    if (job.browserMode === 'headless' && !process.env.AIRINDIA_PROXY_SERVER) {
+      try {
+        await this.discardProfile(this.packageRoot, job.id, task.id);
+      } catch (failure) {
+        // Disk housekeeping must never turn a verified fare into a failed task.
+        task.events.push({ at: new Date().toISOString(), event: 'profile_cleanup_failed',
+          message: failure.message.slice(0, 500) });
+      }
+    }
     await this.publish(job);
     if (DENIAL.has(task.cause?.code)) await this.stop(job, task.cause.code, task.id);
     if (job.status === 'running') {
@@ -498,6 +544,7 @@ export class JobManager extends EventEmitter {
       DENIAL.has(reason) ? 'blocked' : 'partial';
     job.stopReason = reason;
     const stoppedAt = new Date().toISOString();
+    const exceptChild = exceptId ? this.children.get(exceptId) : null;
     clearTimeout(this.launchTimer);
     this.launchTimer = null;
     for (const task of job.tasks) {
@@ -506,6 +553,9 @@ export class JobManager extends EventEmitter {
         task.cause = { code: 'BATCH_STOPPED', detail: reason };
       } else if (task.status === 'running' && task.id !== exceptId &&
           !(task.finishing && !this.children.has(task.id))) {
+        // A route worker owns later dates too. On a denial, let that worker
+        // persist its explicit skipped tail before shutting down its browser.
+        if (exceptChild && this.children.get(task.id) === exceptChild) continue;
         task.status = 'interrupted';
         task.cause = { code: 'BATCH_STOPPED', detail: reason };
         const child = this.children.get(task.id);
@@ -536,7 +586,10 @@ export class JobManager extends EventEmitter {
   pump(job) {
     if (job.status !== 'running') return;
     if (this.verifying) return;
-    const active = job.tasks.filter(task => task.status === 'running').length;
+    // A route batch has one browser worker but marks all of its date tasks
+    // running. Count occupied browser slots, not reserved date records.
+    const active = new Set(job.tasks.filter(task => task.status === 'running')
+      .map(task => task.worker).filter(Boolean)).size;
     const next = job.tasks.find(task => task.status === 'queued');
     if (!next && active === 0) {
       job.status = job.tasks.every(task => task.status === 'ok') ? 'complete' : 'partial';

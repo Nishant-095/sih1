@@ -1,0 +1,154 @@
+{
+  "sources": {
+    "airindia": [
+      {
+        "id": "direct",
+        "server": null
+      },
+      {
+        "id": "proxy-1",
+        "server": "http://proxy-1.example:8080",
+        "username_env": "AIRFARE_PROXY_1_USER",
+        "password_env": "AIRFARE_PROXY_1_PASSWORD"
+      },
+      {
+        "id": "proxy-2",
+        "server": "http://proxy-2.example:8080",
+        "username_env": "AIRFARE_PROXY_2_USER",
+        "password_env": "AIRFARE_PROXY_2_PASSWORD"
+      },
+      {
+        "id": "proxy-3",
+        "server": "http://proxy-3.example:8080",
+        "username_env": "AIRFARE_PROXY_3_USER",
+        "password_env": "AIRFARE_PROXY_3_PASSWORD"
+      },
+      {
+        "id": "proxy-4",
+        "server": "http://proxy-4.example:8080",
+        "username_env": "AIRFARE_PROXY_4_USER",
+        "password_env": "AIRFARE_PROXY_4_PASSWORD"
+      }
+    ],
+    "express": [
+      {
+        "id": "direct",
+        "server": null
+      },
+      {
+        "id": "proxy-1",
+        "server": "http://proxy-1.example:8080",
+        "username_env": "AIRFARE_PROXY_1_USER",
+        "password_env": "AIRFARE_PROXY_1_PASSWORD"
+      },
+      {
+        "id": "proxy-2",
+        "server": "http://proxy-2.example:8080",
+        "username_env": "AIRFARE_PROXY_2_USER",
+        "password_env": "AIRFARE_PROXY_2_PASSWORD"
+      },
+      {
+        "id": "proxy-3",
+        "server": "http://proxy-3.example:8080",
+        "username_env": "AIRFARE_PROXY_3_USER",
+        "password_env": "AIRFARE_PROXY_3_PASSWORD"
+      },
+      {
+        "id": "proxy-4",
+        "server": "http://proxy-4.example:8080",
+        "username_env": "AIRFARE_PROXY_4_USER",
+        "password_env": "AIRFARE_PROXY_4_PASSWORD"
+      }
+    ],
+    "akasa": [
+      {
+        "id": "direct",
+        "server": null
+      },
+      {
+        "id": "proxy-1",
+        "server": "http://proxy-1.example:8080",
+        "username_env": "AIRFARE_PROXY_1_USER",
+        "password_env": "AIRFARE_PROXY_1_PASSWORD"
+      },
+      {
+        "id": "proxy-2",
+        "server": "http://proxy-2.example:8080",
+        "username_env": "AIRFARE_PROXY_2_USER",
+        "password_env": "AIRFARE_PROXY_2_PASSWORD"
+      },
+      {
+        "id": "proxy-3",
+        "server": "http://proxy-3.example:8080",
+        "username_env": "AIRFARE_PROXY_3_USER",
+        "password_env": "AIRFARE_PROXY_3_PASSWORD"
+      },
+      {
+        "id": "proxy-4",
+        "server": "http://proxy-4.example:8080",
+        "username_env": "AIRFARE_PROXY_4_USER",
+        "password_env": "AIRFARE_PROXY_4_PASSWORD"
+      }
+    ],
+    "indigo": [
+      {
+        "id": "direct",
+        "server": null
+      },
+      {
+        "id": "proxy-1",
+        "server": "http://proxy-1.example:8080",
+        "username_env": "AIRFARE_PROXY_1_USER",
+        "password_env": "AIRFARE_PROXY_1_PASSWORD"
+      },
+      {
+        "id": "proxy-2",
+        "server": "http://proxy-2.example:8080",
+        "username_env": "AIRFARE_PROXY_2_USER",
+        "password_env": "AIRFARE_PROXY_2_PASSWORD"
+      },
+      {
+        "id": "proxy-3",
+        "server": "http://proxy-3.example:8080",
+        "username_env": "AIRFARE_PROXY_3_USER",
+        "password_env": "AIRFARE_PROXY_3_PASSWORD"
+      },
+      {
+        "id": "proxy-4",
+        "server": "http://proxy-4.example:8080",
+        "username_env": "AIRFARE_PROXY_4_USER",
+        "password_env": "AIRFARE_PROXY_4_PASSWORD"
+      }
+    ],
+    "spicejet": [
+      {
+        "id": "direct",
+        "server": null
+      },
+      {
+        "id": "proxy-1",
+        "server": "http://proxy-1.example:8080",
+        "username_env": "AIRFARE_PROXY_1_USER",
+        "password_env": "AIRFARE_PROXY_1_PASSWORD"
+      },
+      {
+        "id": "proxy-2",
+        "server": "http://proxy-2.example:8080",
+        "username_env": "AIRFARE_PROXY_2_USER",
+        "password_env": "AIRFARE_PROXY_2_PASSWORD"
+      },
+      {
+        "id": "proxy-3",
+        "server": "http://proxy-3.example:8080",
+        "username_env": "AIRFARE_PROXY_3_USER",
+        "password_env": "AIRFARE_PROXY_3_PASSWORD"
+      },
+      {
+        "id": "proxy-4",
+        "server": "http://proxy-4.example:8080",
+        "username_env": "AIRFARE_PROXY_4_USER",
+        "password_env": "AIRFARE_PROXY_4_PASSWORD"
+      }
+    ]
+  }
+}

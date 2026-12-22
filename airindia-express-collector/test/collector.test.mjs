@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseArgs, dayAccessibleLabel, isFirstParty, isObservedHost,
+import { collect, parseArgs, dayAccessibleLabel, isFirstParty, isObservedHost,
   shouldCaptureJsonBody, classifyFailure, classifyPageState, withDeadline, sourceRole,
-  parseBookingHandoff, isFareResponseCandidate, selectBookingPage, retryDelayMs } from '../src/collect.mjs';
+  parseBookingHandoff, isFareResponseCandidate, selectBookingPage, retryDelayMs,
+  skippedAfter } from '../src/collect.mjs';
 import { parseSearchResponse } from '../src/parse.mjs';
 
 test('transient retries respect both backoff and the configured launch interval', () => {
@@ -23,10 +24,34 @@ test('invalid route, date, browser, and browser-specific HTTP/2 input are reject
   assert.equal(parseArgs(['--search', 'DEL:BOM:2026-10-02', '--renew-session']).renewSession, true);
 });
 
+test('one collector browser session rejects mixed routes before creating a run', async () => {
+  await assert.rejects(collect({ searches: [
+    { origin: 'DEL', destination: 'BOM', travelDate: '2026-12-02' },
+    { origin: 'BOM', destination: 'DEL', travelDate: '2026-12-08' }
+  ] }), error => error.code === 'MIXED_ROUTES_IN_SESSION');
+});
+
+test('five-date transient failure keeps the original cause on every unsubmitted tail date', () => {
+  const queries = ['2026-12-02', '2026-12-08', '2026-12-16', '2026-12-31', '2027-01-15']
+    .map(travelDate => ({ origin: 'DEL', destination: 'BOM', travelDate }));
+  const results = [{ query: queries[0], status: 'failed', stage: 'search_submitted', attempt: 1,
+    cause: { code: 'TIMEOUT', detail: 'the fare request timed out' } }];
+  for (let index = 1; index < queries.length; index++)
+    results.push(skippedAfter(queries[index], results[index - 1].cause));
+  for (const result of results.slice(1)) {
+    assert.equal(result.status, 'skipped');
+    assert.equal(result.stage, null);
+    assert.equal(result.attempt, null);
+    assert.equal('runRoot' in result, false);
+    assert.deepEqual(result.cause, { code: 'BATCH_STOPPED', detail: 'Not submitted after TIMEOUT' });
+  }
+});
+
 test('search defaults to native headless Chrome and the AIX calendar label is exact', () => {
   const options = parseArgs(['--search', 'del:bom:2026-10-02']);
   assert.equal(options.browser, 'chrome');
   assert.equal(options.mode, 'headless');
+  assert.equal(parseArgs(['--search', 'DEL:BOM:2026-10-02', '--background']).mode, 'background');
   assert.equal(options.browserLauncher, 'cdp');
   assert.equal(options.userAgentProfile, 'chrome-compatible');
   assert.equal(options.disableHttp2, false);

@@ -8,8 +8,8 @@ import { execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import { loadProxyPool } from './proxy-pool.mjs';
 import { currentContextExit, preflightProxyPool, probeProxyExit } from './proxy-egress.mjs';
-import { flightHttpFault, flightSearchTransportFault, isBookingResource, isCriticalPageResource, isIndigoUrl, networkAccessFault, preferFlightTransportFailure, stalledFlightSearchFault, stalledResultsDocumentFault } from './faults.mjs';
-import { isFlightSearchResponse, verifiedResponseFares } from './fare-response.mjs';
+import { flightHttpFault, flightSearchTransportFault, isBookingResource, isCriticalPageResource, isIndigoUrl, isNavigationTransportFailure, networkAccessFault, preferFlightTransportFailure, proxyConnectionFault, stalledFlightSearchFault, stalledResultsDocumentFault } from './faults.mjs';
+import { isFlightSearchResponse, matchingFlightResponse } from './fare-response.mjs';
 import { installTlsBridge } from './tls-bridge.mjs';
 import { observeNetwork } from './network-diagnostics.mjs';
 import { capturePageEvidence as evidence } from './page-evidence.mjs';
@@ -17,8 +17,14 @@ import { advanceStage, FailureCircuit, shouldTryBridge } from './reliability.mjs
 import { mayResetIndigoSession, resetIndigoSiteSession } from './session-recovery.mjs';
 import { sourceFingerprint } from './source-fingerprint.mjs';
 import { openFareDetails } from './fare-panel.mjs';
-import { displayedStartingFare } from './starting-fare.mjs';
+import { displayedCabinFares, resolveCabinCells, minimumCabinOffers, cabinKey } from './cabin-fares.mjs';
 import { waitForBookingSession, browserEnvironment } from './booking-session.mjs';
+import { RETRY_DELAY_MS, waitForRetry } from './retry-policy.mjs';
+import { clickDateWithConfirmation } from './date-click.mjs';
+import { recordRunFailure } from './run-failure.mjs';
+import { assertVirtualDisplayEnv, backgroundDisplay } from './background-display.mjs';
+import { flightSubmitButton, freshResultsMatch, openRouteEdit } from './route-edit.mjs';
+import { DEFAULT_DATE_INTERVAL_MS } from './search-pacing.mjs';
 
 const HOME = 'https://www.goindigo.in/';
 const RESULTS_PATH = '/book/flight-select.html';
@@ -30,7 +36,8 @@ const sha256 = value => crypto.createHash('sha256').update(value).digest('hex');
 
 function options(argv) {
   const opts = { searches: [], output: 'runs', profile: '.session', maxFlights: 5, allFlights: true,
-    minIntervalMs: 10000, interactionDelayMs: 0, retries: 2, headless: false, captchaHandoff: false,
+    minIntervalMs: DEFAULT_DATE_INTERVAL_MS, interactionDelayMs: 0, retries: 2, headless: false, background: false,
+    captchaHandoff: false,
     browserEngine: 'firefox', chromePath: null, cdpUrl: null, chromeHttp1: false,
     tlsBridge: false, autoTransport: false, flightHttp1Bridge: false,
     proxyPool: null, proxy: process.env.INDIGO_PROXY_SERVER || null,
@@ -47,6 +54,7 @@ function options(argv) {
   ]);
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--headless') { opts.headless = true; continue; }
+    if (argv[i] === '--background') { opts.background = true; continue; }
     if (argv[i] === '--all-flights') { opts.allFlights = true; continue; }
     if (argv[i] === '--chrome-http1') { opts.chromeHttp1 = true; continue; }
     if (argv[i] === '--tls-bridge') { opts.tlsBridge = true; continue; }
@@ -81,6 +89,12 @@ function options(argv) {
   }
   if (opts.cdpUrl && opts.proxy && (opts.proxyUsername || opts.proxyPassword))
     throw new Error('An attached Chrome proxy must be configured without credentials');
+  if (opts.background && opts.headless)
+    throw new Error('--background and --headless are mutually exclusive');
+  if (opts.background && opts.cdpUrl && process.env.INDIGO_BACKGROUND_DISPLAY_OWNER !== 'collect-with-chrome')
+    throw new Error('--background cannot attach to an unmanaged CDP browser');
+  if (opts.background && opts.cdpUrl && !process.env.INDIGO_VIRTUAL_DISPLAY_EVIDENCE)
+    throw new Error('Managed background CDP is missing virtual display evidence');
   if (!['firefox', 'chromium'].includes(opts.browserEngine)) throw new Error('--browser must be firefox or chromium');
   if (opts.browserEngine === 'firefox' && (opts.chromePath || opts.cdpUrl))
     throw new Error('--chrome-path and --cdp-url require --browser chromium');
@@ -104,11 +118,12 @@ Options:
   --profile DIR            Persistent browser session (default .session)
   --all-flights            Verify every displayed route-matched starting fare (default)
   --max-flights N          Diagnostic limit on fare-detail panels (disables all-flights mode)
-  --min-interval-ms N      Minimum gap between searches (default 10000)
+  --min-interval-ms N      Minimum gap between searches (default ${DEFAULT_DATE_INTERVAL_MS})
   --interaction-delay-ms N Pause between form actions and type airport codes slowly (0..5000, default 0)
   --retries N              Transient page retries (default 2)
   --browser ENGINE         firefox (default) or chromium
   --headless               Headless browser (headed is default)
+  --background             Headed browser on an owned Linux Xvfb display
   --captcha-handoff        Pause once for a person to solve a visible CAPTCHA
   --chrome-path PATH       Use installed Chrome instead of bundled Chromium
   --chrome-http1           Disable HTTP/2 in launched Chrome; with CDP, assert it was launched that way
@@ -207,7 +222,7 @@ async function waitForState(page, predicate, timeoutMs) {
   while (Date.now() < end) {
     const state = await predicate();
     if (state) return state;
-    await sleep(800);
+    await sleep(100);
   }
   return null;
 }
@@ -292,27 +307,56 @@ export async function selectedAirportCode(page, kind) {
   return /,\s*([A-Z]{3})\b/.exec(await field.innerText().catch(() => ''))?.[1] || null;
 }
 
+function departureDateLabel(isoDate) {
+  const date = new Date(`${isoDate}T12:00:00Z`);
+  return `departureDate ${date.getUTCDate()} ` +
+    `${date.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' })} ${date.getUTCFullYear()}`;
+}
+
+export async function closeDepartureDatePicker(page, isoDate) {
+  const expected = departureDateLabel(isoDate);
+  const selectedField = page.getByRole('button', { name: /^departureDate/ }).last();
+  const selectedLabel = async () => {
+    if (!await selectedField.count()) return null;
+    return selectedField.evaluate(el => el.getAttribute('aria-label')).catch(() => null);
+  };
+  if (await selectedLabel() !== expected) throw Object.assign(
+    new Error(`Departure date is not confirmed as ${isoDate} before Search`),
+    { code: 'FORM_UNCONFIRMED' });
+  const field = page.locator('.search-widget-form-body__departure .booking-widget-field').first();
+  const calendar = page.locator('.rdrMonthName').filter({ visible: true }).first();
+  const fieldExists = await field.count() > 0;
+  const open = (fieldExists && await field.evaluate(el => el.getAttribute('aria-expanded')).catch(() => null) === 'true') ||
+    await calendar.isVisible().catch(() => false);
+  if (open) {
+    // Escape closes the desktop React date popover. The mobile-only "Close panel"
+    // control can be present in the DOM while hidden, and toggling the field may
+    // reopen the calendar after its selected date has been committed.
+    await page.keyboard.press('Escape').catch(() => {});
+    await calendar.waitFor({ state: 'hidden', timeout: 1800 }).catch(() => {});
+  }
+  if (await selectedLabel() !== expected) throw Object.assign(
+    new Error(`Departure date changed while closing calendar for ${isoDate}`),
+    { code: 'FORM_UNCONFIRMED' });
+  // On some IndiGo layouts Escape leaves the calendar open while Search remains
+  // unobstructed. Confirm standard Playwright pointer action can reach it; the
+  // actual click is still deferred to the submit path below.
+  const search = await flightSubmitButton(page);
+  if (await search.filter({ visible: true }).count()) await search.click({ trial: true, timeout: 5000 });
+}
+
 export async function chooseDate(page, isoDate, pause = async () => {}) {
   const target = new Date(`${isoDate}T12:00:00Z`);
   const departure = page.getByRole('button', { name: /^departureDate/ }).first();
   const selectedLabel = async () => page.getByRole('button', { name: /^departureDate/ })
     .last().getAttribute('aria-label').catch(() => null);
-  const labelFor = date => `departureDate ${date.getUTCDate()} ` +
-    `${date.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' })} ${date.getUTCFullYear()}`;
-  const expected = labelFor(target);
+  const labelFor = date => departureDateLabel(date.toISOString().slice(0, 10));
+  const expected = departureDateLabel(isoDate);
   // The widget often starts with T+1 already selected; opening and advancing it can change a valid date.
   if (await selectedLabel() === expected) {
     // The airport commit can leave the selected-date calendar open over Search.
-    // Dismiss it with a real outside click; selecting the same day does not
-    // close this version of IndiGo's picker.
-    const calendar = page.locator('.rdrMonthName').filter({ visible: true }).first();
-    if (await calendar.isVisible().catch(() => false)) {
-      await page.mouse.click(12, Math.floor((page.viewportSize()?.height || 900) / 2));
-      await calendar.waitFor({ state: 'hidden', timeout: 5000 });
-      if (await selectedLabel() !== expected) throw Object.assign(
-        new Error(`Departure date changed while closing calendar for ${isoDate}`),
-        { code: 'FORM_UNCONFIRMED' });
-    }
+    // Escape dismisses it without selecting a different date.
+    await closeDepartureDatePicker(page, isoDate);
     return;
   }
   const monthNames = page.locator('.rdrMonthName').filter({ visible: true });
@@ -326,19 +370,31 @@ export async function chooseDate(page, isoDate, pause = async () => {}) {
   await monthNames.first().waitFor({ state: 'visible', timeout: 10000 });
   const targetHeading = target.toLocaleString('en-GB',
     { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const monthOrdinal = heading => {
+    const parsed = new Date(`1 ${heading} 12:00:00 GMT`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.getUTCFullYear() * 12 + parsed.getUTCMonth();
+  };
+  const targetOrdinal = target.getUTCFullYear() * 12 + target.getUTCMonth();
   for (let n = 0; n < 13; n++) {
     const before = await headings();
     if (before.includes(targetHeading)) break;
     if (!before.length) throw Object.assign(new Error('Calendar month heading is unavailable'),
       { code: 'CALENDAR_NAVIGATION_FAILED' });
-    await pause('date_next_month');
-    const next = page.getByRole('button', { name: 'Next Month' }).filter({ visible: true }).first();
-    await next.click({ timeout: 10000 });
+    const leftOrdinal = monthOrdinal(before[0]);
+    if (leftOrdinal === null) throw Object.assign(new Error(`Unrecognised calendar heading ${before[0]}`),
+      { code: 'CALENDAR_NAVIGATION_FAILED' });
+    const direction = targetOrdinal < leftOrdinal ? 'Previous Month' : 'Next Month';
+    await pause(direction === 'Previous Month' ? 'date_previous_month' : 'date_next_month');
+    const arrow = page.getByRole('button', { name: direction }).filter({ visible: true }).first();
+    await arrow.click({ timeout: 10000 });
     let changed = await waitForState(page, async () => {
       const after = await headings();
       return after.join('|') !== before.join('|') ? after : null;
     }, 4500);
     if (!changed) {
+      if (direction === 'Previous Month') throw Object.assign(
+        new Error(`Calendar stayed at ${before.join(' and ')} toward ${isoDate}`),
+        { code: 'CALENDAR_NAVIGATION_FAILED' });
       // Some sessions ignore the arrow. Select the last day of the right-hand month,
       // then reopen the calendar so the picker starts from the new selected month.
       const right = before.at(-1);
@@ -351,11 +407,13 @@ export async function chooseDate(page, isoDate, pause = async () => {}) {
         new Error(`Calendar showed ${before.join(' and ')} but not ${isoDate}`),
         { code: 'CALENDAR_NAVIGATION_FAILED' });
       await pause('date_bridge_month');
-      await monthButton(right, bridgeIso).click({ timeout: 10000 });
-      if (await selectedLabel() !== labelFor(bridge)) throw Object.assign(
-        new Error(`Calendar did not confirm bridge date ${bridgeIso}`),
-        { code: 'CALENDAR_NAVIGATION_FAILED' });
-      await departure.click({ timeout: 10000 });
+      await clickDateWithConfirmation({ page, isoDate: bridgeIso,
+        expectedLabel: labelFor(bridge), selectedLabel,
+        monthButton: () => monthButton(right, bridgeIso), clickTimeoutMs: 10000 });
+      // Selecting the bridge day does not always close IndiGo's calendar.
+      // Clicking an already open picker would close it and lose the next month.
+      if (!await monthNames.first().isVisible().catch(() => false))
+        await departure.click({ timeout: 10000 });
       await monthNames.first().waitFor({ state: 'visible', timeout: 10000 });
       changed = await headings();
     }
@@ -367,11 +425,9 @@ export async function chooseDate(page, isoDate, pause = async () => {}) {
   if (!visibleMonths.includes(targetHeading)) throw Object.assign(
     new Error(`Travel month ${targetHeading} did not appear; visible: ${visibleMonths.join(' and ')}`),
     { code: 'DATE_UNAVAILABLE' });
-  await monthButton(targetHeading, isoDate).click({ timeout: 10000 });
-  const chosen = await selectedLabel();
-  if (chosen !== expected) throw Object.assign(
-    new Error(`Departure date not confirmed as ${isoDate}: ${chosen}`),
-    { code: 'FORM_UNCONFIRMED' });
+  await clickDateWithConfirmation({ page, isoDate, expectedLabel: expected,
+    selectedLabel, monthButton: () => monthButton(targetHeading, isoDate), clickTimeoutMs: 10000 });
+  await closeDepartureDatePicker(page, isoDate);
 }
 
 function money(text) {
@@ -450,6 +506,7 @@ async function collectRows(page, query, dir, maxFlights, log, net, attemptNetSta
       }
       const sourceJourney = responseFares.get(info.journeyKey);
       const sourceOffer = sourceJourney?.offers.find(offer =>
+        offer.cabin === 'Economy' &&
         offer.currency === price.currency &&
         Math.abs(offer.base - price.base) <= 1 &&
         Math.abs(offer.taxesAndFees - price.taxesAndFees) <= 1 &&
@@ -480,7 +537,7 @@ async function collectRows(page, query, dir, maxFlights, log, net, attemptNetSta
       panelFailures = 0;
       consecutiveRowErrors = 0;
       await persist();
-      await log('fare', { flights: quote.flights, total: quote.price.total, base: quote.price.base,
+      await log('fare', { query, flights: quote.flights, total: quote.price.total, base: quote.price.base,
         taxesAndFees: quote.price.taxesAndFees });
       await sleep(800 + Math.floor(Math.random() * 400));
     } catch (error) {
@@ -489,7 +546,7 @@ async function collectRows(page, query, dir, maxFlights, log, net, attemptNetSta
       if (['ACCESS_DENIED', 'CAPTCHA', 'SESSION_EXPIRED', 'SESSION_INVALID',
         'RATE_LIMITED', 'SITE_ERROR'].includes(error.code)) throw error;
       result.errors.push({ row: i, journeyKey: info?.journeyKey, cause: error.message });
-      await log('fare_error', { row: i, cause: error.message });
+      await log('fare_error', { query, row: i, cause: error.message });
       consecutiveRowErrors++;
       if (error.code === 'FARE_DETAILS_UNAVAILABLE') {
         panelFailures++;
@@ -509,72 +566,120 @@ async function collectRows(page, query, dir, maxFlights, log, net, attemptNetSta
   }
 }
 
-async function collectAllRows(page, query, dir, log, net, attemptNetStart, result,
+export async function collectAllRows(page, query, dir, log, net, attemptNetStart, result,
   responseFares, responseEvidence, resultPageEvidence, persist) {
   const rows = page.locator('[role="row"][data-journey-key]');
   const count = await rows.count();
   result.visibleRowCount = count;
+  const expectedCabins = [...responseFares].flatMap(([journeyKey, journey]) =>
+    [...minimumCabinOffers(journey).keys()].map(cabin => ({ journeyKey, cabin })));
   result.coverage = { expectedJourneys: responseFares.size, displayedEligibleRows: 0,
-    captured: 0, excludedNearbyRows: 0, complete: false, missingJourneyKeys: [] };
+    expectedCabinFares: expectedCabins.length, capturedCabinFares: 0,
+    captured: 0, excludedNearbyRows: 0, complete: false, missingJourneyKeys: [], missingCabins: [],
+    responseFile: responseEvidence.file, responseSha256: responseEvidence.sha256 };
   await log('inventory_count', { query, displayedRows: count,
-    expectedJourneys: responseFares.size });
-  const captured = new Set();
-  for (let i = 0; i < count; i++) {
-    await stopOnPageFault(page, net, attemptNetStart);
-    const info = await rowInfo(rows.nth(i), query);
-    const sourceJourney = responseFares.get(info.journeyKey);
-    if (!sourceJourney || info.departureAirport !== query.origin ||
-        info.arrivalAirport !== query.destination) {
-      result.coverage.excludedNearbyRows++;
-      continue;
+    expectedJourneys: responseFares.size, expectedCabinFares: expectedCabins.length });
+  const captured = new Set(), capturedCabins = new Set();
+  try {
+    for (let i = 0; i < count; i++) {
+      await stopOnPageFault(page, net, attemptNetStart);
+      const row = rows.nth(i);
+      const info = await rowInfo(row, query);
+      const sourceJourney = responseFares.get(info.journeyKey);
+      if (!sourceJourney || info.departureAirport !== query.origin ||
+          info.arrivalAirport !== query.destination) {
+        result.coverage.excludedNearbyRows++;
+        continue;
+      }
+      result.coverage.displayedEligibleRows++;
+      if (!info.flights.length || !info.departureTime || !info.arrivalTime ||
+          sourceJourney.flights.join(',') !== info.flights.join(',')) {
+        result.errors.push({ row: i, journeyKey: info.journeyKey, cause: 'FLIGHT_IDENTITY_INCOMPLETE' });
+        continue;
+      }
+      const displayed = resolveCabinCells(await row.evaluate(displayedCabinFares), sourceJourney);
+      const offers = minimumCabinOffers(sourceJourney);
+      if (!offers.size) result.errors.push({ row: i, journeyKey: info.journeyKey, cause: 'CABIN_UNVERIFIED' });
+      for (const cell of displayed) if (!offers.has(cell.cabin)) result.errors.push({
+        row: i, journeyKey: info.journeyKey, cabin: cell.cabin,
+        cause: 'DISPLAYED_CABIN_RESPONSE_MISSING' });
+      for (const [cabin, offer] of offers) {
+        const key = cabinKey(info.journeyKey, cabin);
+        if (capturedCabins.has(key)) continue;
+        const cells = displayed.filter(cell => cell.cabin === cabin);
+        const cell = cells[0];
+        if (cells.length !== 1 || Math.abs(cell.total - offer.total) > 1) {
+          result.errors.push({ row: i, journeyKey: info.journeyKey, cabin,
+            cause: 'PAGE_RESPONSE_CABIN_FARE_MISMATCH', displayedStart: cell?.total ?? null,
+            responseStart: offer.total });
+          continue;
+        }
+        const rowFile = `fare-${String(result.fares.length + 1).padStart(3, '0')}-row.html`;
+        await fs.writeFile(path.join(dir, rowFile), info.rowHtml, { mode: 0o600 });
+        const quote = { ...info, rowHtml: undefined, collectedAt: now(), cabin, fareBrand: 'Starting fare',
+          price: { currency: 'INR', base: offer.base, taxesAndFees: offer.taxesAndFees,
+            total: offer.total, displayedAs: 'lowest displayed cabin starting fare before possible convenience fee',
+            note: 'Cabin and breakdown verified against the matching IndiGo flight-search response' },
+          sourceOffer: { productClass: offer.productClass, cabin: offer.cabin,
+            responseFile: responseEvidence.file, responseSha256: responseEvidence.sha256 },
+          evidence: { mode: 'response_row', cabinLabel: cell.label, cabinSource: cell.cabinSource,
+            cabinPriceText: cell.priceText,
+            resultPage: resultPageEvidence.html, resultScreenshot: resultPageEvidence.screenshot,
+            resultPageSha256: resultPageEvidence.htmlSha256,
+            resultScreenshotSha256: resultPageEvidence.screenshotSha256,
+            rowHtml: rowFile, rowSha256: sha256(info.rowHtml) } };
+        result.fares.push(quote);
+        captured.add(info.journeyKey); capturedCabins.add(key);
+        result.coverage.captured = captured.size;
+        result.coverage.capturedCabinFares = capturedCabins.size;
+        await persist();
+        await log('fare', { query, cabin, flights: quote.flights, total: quote.price.total,
+          base: quote.price.base, taxesAndFees: quote.price.taxesAndFees,
+          captured: captured.size, expected: responseFares.size,
+          capturedCabinFares: capturedCabins.size, expectedCabinFares: expectedCabins.length });
+      }
     }
-    result.coverage.displayedEligibleRows++;
-    if (captured.has(info.journeyKey)) continue;
-    const start = displayedStartingFare(info.rowLabel);
-    const offer = sourceJourney.offers.filter(item => item.currency === 'INR')
-      .sort((a, b) => a.total - b.total)[0];
-    if (!info.flights.length || !info.departureTime || !info.arrivalTime ||
-        sourceJourney.flights.join(',') !== info.flights.join(',') ||
-        !offer || start === null || Math.abs(start - offer.total) > 1) {
-      result.errors.push({ row: i, journeyKey: info.journeyKey,
-        cause: 'PAGE_RESPONSE_FARE_MISMATCH', displayedStart: start,
-        responseStart: offer?.total || null });
-      continue;
-    }
-    const rowFile = `fare-${String(result.fares.length + 1).padStart(3, '0')}-row.html`;
-    await fs.writeFile(path.join(dir, rowFile), info.rowHtml, { mode: 0o600 });
-    const quote = { ...info, rowHtml: undefined, collectedAt: now(),
-      cabin: 'Displayed starting fare', fareBrand: 'Starting fare',
-      price: { currency: 'INR', base: offer.base, taxesAndFees: offer.taxesAndFees,
-        total: offer.total, displayedAs: 'lowest displayed starting fare before possible convenience fee',
-        note: 'Breakdown from matching IndiGo flight-search response' },
-      sourceOffer: { productClass: offer.productClass, responseFile: responseEvidence.file,
-        responseSha256: responseEvidence.sha256 },
-      evidence: { mode: 'response_row', resultPage: resultPageEvidence.html,
-        resultScreenshot: resultPageEvidence.screenshot,
-        resultPageSha256: resultPageEvidence.htmlSha256,
-        resultScreenshotSha256: resultPageEvidence.screenshotSha256,
-        rowHtml: rowFile, rowSha256: sha256(info.rowHtml) } };
-    result.fares.push(quote);
-    captured.add(info.journeyKey);
+  } finally {
     result.coverage.captured = captured.size;
+    result.coverage.capturedCabinFares = capturedCabins.size;
+    result.coverage.missingJourneyKeys = [...responseFares.keys()].filter(key => !captured.has(key));
+    result.coverage.missingCabins = expectedCabins.filter(item => !capturedCabins.has(cabinKey(item.journeyKey, item.cabin)));
+    result.coverage.complete = result.coverage.missingJourneyKeys.length === 0 &&
+      result.coverage.missingCabins.length === 0 && result.errors.length === 0;
     await persist();
-    await log('fare', { flights: quote.flights, total: quote.price.total,
-      base: quote.price.base, taxesAndFees: quote.price.taxesAndFees,
-      captured: captured.size, expected: responseFares.size });
   }
-  result.coverage.missingJourneyKeys = [...responseFares.keys()].filter(key => !captured.has(key));
-  result.coverage.complete = result.coverage.missingJourneyKeys.length === 0 &&
-    result.coverage.captured === responseFares.size && result.errors.length === 0;
-  await persist();
   await log('inventory_complete', { query, ...result.coverage });
   if (!result.coverage.complete)
-    throw Object.assign(new Error(`Verified ${captured.size}/${responseFares.size} route-matched journeys; ${result.coverage.missingJourneyKeys.length} could not be matched to a displayed starting fare`),
+    throw Object.assign(new Error(`Verified ${capturedCabins.size}/${expectedCabins.length} cabin fares across ${captured.size}/${responseFares.size} journeys`),
       { code: 'COVERAGE_INCOMPLETE' });
 }
 
 export async function collectSearches(argv = process.argv.slice(2), runtime = null) {
   const opts = options(argv);
+  if (runtime && opts.background)
+    throw new Error('Background display mode requires a one-shot browser session');
+  let directDisplay = null;
+  let virtualDisplayEvidence = null;
+  if (opts.background && opts.cdpUrl) {
+    try { virtualDisplayEvidence = JSON.parse(process.env.INDIGO_VIRTUAL_DISPLAY_EVIDENCE); }
+    catch { throw new Error('Managed background CDP has invalid virtual display evidence'); }
+    const pid = Number(virtualDisplayEvidence?.pid);
+    if (virtualDisplayEvidence?.kind !== 'virtual' || virtualDisplayEvidence?.driver !== 'Xvfb' ||
+        virtualDisplayEvidence?.owned !== true || !Number.isInteger(pid) || pid < 1 ||
+        !/^:\d+$/.test(virtualDisplayEvidence?.display || ''))
+      throw new Error('Managed background CDP evidence is incomplete');
+    if (process.platform === 'linux') {
+      if (process.env.DISPLAY !== virtualDisplayEvidence.display ||
+          Number(process.env.AIRFARE_XVFB_PID) !== pid ||
+          process.env.AIRFARE_VIRTUAL_DISPLAY !== virtualDisplayEvidence.display)
+        throw new Error('Managed background CDP environment does not match its display evidence');
+      const command = await fs.readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+      if (!command.includes('Xvfb')) throw new Error('Managed background display process is not live');
+    }
+  }
+  const routeProxy = process.env.AIRFARE_CHROME_PROXY_SERVER ?
+    await import('../../central-panel/bridge/proxy-observation.mjs') : null;
+  if (routeProxy) opts.profile = routeProxy.profileForRoute(opts.profile);
   if (runtime) opts.cdpUrl = 'worker-owned';
   if (opts.help) { help(); return; }
   const runId = `${now().replaceAll(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
@@ -586,13 +691,15 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
     sourceFingerprint: await sourceFingerprint(),
     requestedSearches: opts.searches,
     profile: path.resolve(opts.profile), browserEngine: opts.browserEngine,
-    browserMode: opts.cdpUrl ? (process.env.INDIGO_VIRTUAL_DISPLAY === '1' ?
-      'virtual-display-cdp' : opts.headless ? 'headless-cdp' : 'headed-cdp') :
-      opts.headless ? 'headless' : 'headed',
+    browserMode: opts.cdpUrl ? (opts.background ? 'virtual-display-cdp' :
+      opts.headless ? 'headless-cdp' : 'headed-cdp') :
+      opts.background ? 'background' : opts.headless ? 'headless' : 'headed',
+    browserDisplay: opts.background ? 'virtual' : opts.headless ? 'headless' : 'headed',
+    nativeHeadless: opts.background ? false : opts.headless,
     chromeHttp1: opts.chromeHttp1, tlsBridge: opts.tlsBridge,
     autoTransport: opts.autoTransport, flightHttp1Bridge: opts.flightHttp1Bridge,
-    interactionDelayMs: opts.interactionDelayMs,
-    fareCaptureMode: opts.allFlights ? 'all_starting_fares_v1' : 'fare_panels_v1',
+    interactionDelayMs: opts.interactionDelayMs, minIntervalMs: opts.minIntervalMs,
+    fareCaptureMode: opts.allFlights ? 'all_cabin_starting_fares_v1' : 'fare_panels_v1',
     searches: [], status: 'running' };
   const log = async (event, fields = {}) => {
     const record = { at: now(), event, ...fields };
@@ -601,11 +708,48 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
     else console.log(JSON.stringify(record));
   };
   await writeJson(path.join(root, 'manifest.json'), manifest);
-  let browser, context, pool, anchorPage;
+  let browser, context, pool, anchorPage, setupComplete = false;
+  let reusablePage = null;
   const assetCache = new Map();
   const failureCircuit = new FailureCircuit(2);
   const strategyByProxy = new Map();
+  let signalShutdown = null;
+  let backgroundSignalHandler = null;
   try {
+    if (opts.background && !opts.cdpUrl) {
+      directDisplay = await backgroundDisplay({ env: process.env, prefix: 'INDIGO' });
+      assertVirtualDisplayEnv(directDisplay.env);
+      virtualDisplayEvidence = directDisplay.evidence;
+      manifest.virtualDisplay = virtualDisplayEvidence;
+      await writeJson(path.join(root, 'virtual-display.json'), virtualDisplayEvidence);
+      await log('virtual_display_started', { display: directDisplay.display,
+        pid: directDisplay.pid, driver: 'Xvfb' });
+      backgroundSignalHandler = signal => {
+        signalShutdown ??= (async () => {
+          manifest.status = 'interrupted';
+          for (const result of manifest.searches) {
+            if (result.status !== 'running') continue;
+            result.status = 'interrupted';
+            result.finishedAt = now();
+            result.cause = { code: 'USER_CANCELLED', detail: 'Collection stopped by signal' };
+          }
+          await context?.close().catch(() => {});
+          await anchorPage?.close().catch(() => {});
+          await browser?.close().catch(() => {});
+          await directDisplay.close().catch(() => {});
+          manifest.virtualDisplay = directDisplay.evidence;
+          manifest.finishedAt = now();
+          await writeJson(path.join(root, 'virtual-display.json'), directDisplay.evidence);
+          await writeJson(path.join(root, 'manifest.json'), manifest);
+          process.exit(signal === 'SIGINT' ? 130 : 143);
+        })().catch(() => process.exit(signal === 'SIGINT' ? 130 : 143));
+      };
+      process.once('SIGTERM', backgroundSignalHandler);
+      process.once('SIGINT', backgroundSignalHandler);
+    } else if (opts.background) {
+      manifest.virtualDisplay = virtualDisplayEvidence;
+      await writeJson(path.join(root, 'virtual-display.json'), virtualDisplayEvidence);
+    }
     pool = await loadProxyPool(opts);
     if (opts.proxyPool) pool = await preflightProxyPool(pool, opts, log);
     manifest.proxyPool = pool.snapshot();
@@ -628,8 +772,10 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
       // when the just-collected search tab is their last open tab.
       anchorPage = await context.newPage();
     }
+    setupComplete = true;
     let lastSearch = 0;
     let sessionResetUsed = false;
+    let resultsRoute = null;
     for (let index = 0; index < opts.searches.length; index++) {
       const query = opts.searches[index];
       const dir = path.join(root, `${String(index + 1).padStart(2, '0')}-${query.origin}-${query.destination}-${query.travelDate}`);
@@ -675,6 +821,8 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
           const attemptNetStart = net.length;
           const responseReads = [];
           const flightResponses = [];
+          let captureFlightResponses = false;
+          const armedFlightRequests = new WeakSet();
           const failureResponseReads = [];
           const flightHttpFaults = [];
           const pendingResources = new Map();
@@ -694,14 +842,19 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             attemptRecord.strategy = opts.tlsBridge ||
               (opts.autoTransport && strategyByProxy.get(selectedProxy.id) === 'bridge') ?
               'bridge' : 'browser';
-            if (!opts.cdpUrl) {
+            if (!opts.cdpUrl && !context) {
               const launch = { headless: opts.headless, viewport: { width: 1440, height: 900 },
                 locale: 'en-IN', timezoneId: 'Asia/Kolkata' };
+              if (opts.browserEngine === 'chromium') launch.args = ['--disable-setuid-sandbox'];
               if (opts.chromePath) launch.executablePath = opts.chromePath;
-              if (opts.chromeHttp1) launch.args = ['--disable-http2'];
+              if (opts.background) {
+                launch.env = directDisplay?.env || process.env;
+                if (opts.browserEngine === 'chromium') launch.args = [...(launch.args || []), '--ozone-platform=x11'];
+              }
+              if (opts.chromeHttp1) launch.args = [...(launch.args || []), '--disable-http2'];
               if (selectedProxy.proxy) launch.proxy = selectedProxy.proxy;
-              const profile = pool.entries.length === 1 ? path.resolve(opts.profile, opts.browserEngine) :
-                path.resolve(opts.profile, `proxy-${selectedProxy.id}`, opts.browserEngine);
+              const profile = pool.entries.length === 1 ? path.resolve(manifest.profile, opts.browserEngine) :
+                path.resolve(manifest.profile, `proxy-${selectedProxy.id}`, opts.browserEngine);
               const engine = opts.browserEngine === 'firefox' ? firefox : chromium;
               context = await engine.launchPersistentContext(profile, launch);
             }
@@ -710,11 +863,14 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
               try {
                 // A CDP attachment cannot configure Chrome. Confirm that its actual exit
                 // matches a separate browser using the requested proxy before site access.
-                if (opts.cdpUrl && !selectedProxy.exitIp)
+                if (opts.cdpUrl && !selectedProxy.exitIp && !routeProxy)
                   selectedProxy.exitIp = await probeProxyExit(selectedProxy, opts);
-                observedExit = await currentContextExit(context);
+                if (routeProxy) {
+                  const proof = await routeProxy.verifyBrowserProxy(context);
+                  observedExit = proof.verified_exit_ip;
+                } else observedExit = await currentContextExit(context);
               } catch (error) { throw Object.assign(new Error(`Proxy exit check failed: ${error.message}`),
-                { code: 'PROXY_EGRESS_UNVERIFIED' }); }
+                { code: error.code === 'PROXY_EXIT_CHANGED' ? 'PROXY_EXIT_CHANGED' : 'PROXY_EGRESS_UNVERIFIED' }); }
               if (selectedProxy.exitIp && observedExit !== selectedProxy.exitIp)
                 throw Object.assign(new Error(`Proxy exit changed from ${selectedProxy.exitIp} to ${observedExit}`),
                   { code: 'PROXY_EXIT_CHANGED' });
@@ -727,11 +883,13 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
               failure => bridgeFailures.push(failure), assetCache,
               { flightHttp1: opts.flightHttp1Bridge });
             if (runtime?.closing) throw Object.assign(new Error('Browser worker is shutting down'), { code: 'COLLECTION_CANCELLED' });
-            page = runtime?.page && !runtime.page.isClosed() ? runtime.page : await context.newPage();
+            page = runtime?.page && !runtime.page.isClosed() ? runtime.page :
+              reusablePage && !reusablePage.isClosed() ? reusablePage : await context.newPage();
+            if (!runtime) reusablePage = page;
             if (runtime) {
               runtime.page = page;
-              await page.setViewportSize({ width: 1440, height: 900 });
             }
+            await page.setViewportSize({ width: 1440, height: 900 });
             diagnostics = await observeNetwork(page);
             const navigatorWebdriver = await page.evaluate(() => navigator.webdriver).catch(() => null);
             const navigatorUserAgent = await page.evaluate(() => navigator.userAgent).catch(() => null);
@@ -740,6 +898,12 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
               navigatorWebdriver, navigatorUserAgent });
             await stage('browser_ready');
             listen('request', request => {
+              if (captureFlightResponses && isFlightSearchResponse(request.url())) {
+                armedFlightRequests.add(request);
+                // Anchor the next date's interval to the actual flight POST;
+                // homepage navigation can delay its request after the click.
+                if (request.method() === 'POST') lastSearch = Date.now();
+              }
               if (!isCriticalPageResource(request.url(), request.resourceType())) return;
               const item = { at: now(), proxyId: selectedProxy.id,
                 started: true, resourceType: request.resourceType(), url: redactUrl(request.url()) };
@@ -754,14 +918,14 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                   resourceType: response.request().resourceType(), url: redactUrl(url) };
                 recordNetwork(item);
               }
-              if (isFlightSearchResponse(url) && response.status() === 200) {
+              if (armedFlightRequests.has(response.request()) && isFlightSearchResponse(url) && response.status() === 200) {
                 responseReads.push(response.text().then(body => {
-                  flightResponses.push({ body, capturedAt: now() });
+                  flightResponses.push({ body, sourceUrl: redactUrl(url), capturedAt: now() });
                 }).catch(error => {
                   pageErrors.push({ at: now(), proxyId: selectedProxy.id,
                     message: `Flight-search response body unavailable: ${error.message}` });
                 }));
-              } else if (isFlightSearchResponse(url) && [401, 403, 429].includes(response.status())) {
+              } else if (armedFlightRequests.has(response.request()) && isFlightSearchResponse(url) && [401, 403, 429].includes(response.status())) {
                 const status = response.status();
                 const file = `flight-search-http-${status}-attempt-${attempt + 1}-${failureResponseReads.length + 1}.bin`;
                 failureResponseReads.push(response.body().then(async body => {
@@ -790,32 +954,38 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
               if (pageErrors.length < 50) pageErrors.push({ at: now(), proxyId: selectedProxy.id,
                 message: error.message });
             });
-            const gap = opts.minIntervalMs - (Date.now() - lastSearch);
-            if (gap > 0) await sleep(gap);
-            lastSearch = Date.now();
-            await log('search_start', { query, proxyId: selectedProxy.id,
-              strategy: attemptRecord.strategy, attempt: attempt + 1 });
-            const response = await page.goto(HOME, { waitUntil: 'domcontentloaded', timeout: 45000 });
-            const homeStatus = response?.status() ?? null;
-            await stage('homepage_loaded');
-            const homeState = await waitForState(page, async () => {
-              const fault = await pageFault(page, homeStatus, net, attemptNetStart);
-              if (fault) return { fault };
-              if (await page.getByRole('main', { name: 'Booking Widget' }).getByRole('button', { name: /^sourceCity/ }).count()) return { ready: true };
-              return null;
-            }, 20000);
-            result.evidence.push(await evidence(page, dir, `home-attempt-${attempt + 1}`));
-            if (homeState?.fault) {
-              const { code, detail } = homeState.fault;
-              throw Object.assign(new Error(detail), { code });
+            const editCurrentResults = resultsRoute === `${query.origin}-${query.destination}` &&
+              page.url().includes(RESULTS_PATH);
+            let homeStatus = null;
+            if (editCurrentResults) {
+              const editFault = await pageFault(page, null, net, attemptNetStart);
+              if (editFault) throw Object.assign(new Error(editFault.detail), { code: editFault.code });
+              await openRouteEdit(page);
+              await stage('edit_widget_ready');
+            } else {
+              const response = await page.goto(HOME, { waitUntil: 'domcontentloaded', timeout: 45000 });
+              homeStatus = response?.status() ?? null;
+              await stage('homepage_loaded');
+              const homeState = await waitForState(page, async () => {
+                const fault = await pageFault(page, homeStatus, net, attemptNetStart);
+                if (fault) return { fault };
+                if (await page.getByRole('main', { name: 'Booking Widget' }).getByRole('button', { name: /^sourceCity/ }).count()) return { ready: true };
+                return null;
+              }, 20000);
+              result.evidence.push(await evidence(page, dir, `home-attempt-${attempt + 1}`));
+              if (homeState?.fault) {
+                const { code, detail } = homeState.fault;
+                throw Object.assign(new Error(detail), { code });
+              }
+              if (!homeState?.ready) throw Object.assign(new Error('Booking widget did not render within 20 seconds'), { code: 'BOOKING_WIDGET_UNAVAILABLE' });
+              await stage('widget_ready');
             }
-            if (!homeState?.ready) throw Object.assign(new Error('Booking widget did not render within 20 seconds'), { code: 'BOOKING_WIDGET_UNAVAILABLE' });
             attemptRecord.qualification = { at: now(), homeStatus, widgetVisible: true,
+              reusedResultsPage: editCurrentResults,
               proxyExitIp: selectedProxy.exitIp || null,
               widgetResources: net.slice(attemptNetStart).filter(item =>
                 /\/bw-(?:main|additional)\.json|\/v1\/setting\/indigowidgets/.test(item.url))
                 .map(({ url, status, failed }) => ({ url, status: status || null, failed: failed || null })) };
-            await stage('widget_ready');
             const cookie = page.getByRole('button', { name: 'Accept Essential Only' });
             if (await cookie.count()) {
               await pause('cookie_choice');
@@ -823,10 +993,14 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             }
             const typingDelayMs = opts.interactionDelayMs ?
               Math.max(80, Math.min(300, Math.floor(opts.interactionDelayMs / 6))) : 0;
-            await chooseAirport(page, 'source', query.origin, pause, typingDelayMs,
-              opts.headless);
-            await chooseAirport(page, 'destination', query.destination, pause, typingDelayMs);
-            await chooseDate(page, query.travelDate, pause);
+            if (await selectedAirportCode(page, 'source') !== query.origin)
+              await chooseAirport(page, 'source', query.origin, pause, typingDelayMs,
+                opts.headless);
+            if (await selectedAirportCode(page, 'destination') !== query.destination)
+              await chooseAirport(page, 'destination', query.destination, pause, typingDelayMs);
+            // The existing results widget confirms the exact date itself;
+            // follow-up edits do not need the initial form's action delays.
+            await chooseDate(page, query.travelDate, editCurrentResults ? undefined : pause);
             const selectedOrigin = await selectedAirportCode(page, 'source');
             const selectedDestination = await selectedAirportCode(page, 'destination');
             if (selectedOrigin !== query.origin || selectedDestination !== query.destination)
@@ -834,23 +1008,35 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                 { code: 'FORM_MISMATCH' });
             await stage('route_date_confirmed');
             result.evidence.push(await evidence(page, dir, `filled-search-attempt-${attempt + 1}`));
-            await pause('review_before_search');
+            if (!editCurrentResults) await pause('review_before_search');
             const readiness = await waitForBookingSession(page, pendingResources,
               () => pageFault(page, null, net, attemptNetStart));
             attemptRecord.browserEnvironment = await browserEnvironment(page);
             await log('booking_session_ready', { query, ...readiness,
               browserEnvironment: attemptRecord.browserEnvironment });
             await stopOnPageFault(page, net, attemptNetStart);
-            await page.getByRole('button', { name: 'Search', exact: true }).click();
+            const gap = opts.minIntervalMs - (Date.now() - lastSearch);
+            if (gap > 0) {
+              await log('search_pacing', { query, intervalMs: opts.minIntervalMs,
+                waitMs: gap, nextSearchAt: new Date(lastSearch + opts.minIntervalMs).toISOString(),
+                detail: `Waiting ${Math.ceil(gap / 1000)} seconds before the next date search` });
+              await sleep(gap);
+            }
+            await stopOnPageFault(page, net, attemptNetStart);
+            await closeDepartureDatePicker(page, query.travelDate);
+            lastSearch = Date.now();
+            await log('search_start', { query, proxyId: selectedProxy.id,
+              strategy: attemptRecord.strategy, attempt: attempt + 1 });
+            captureFlightResponses = true;
+            await (await flightSubmitButton(page)).click();
             await log('search_submitted', { query, atUrl: redactUrl(page.url()) });
             await stage('search_submitted');
             const state = await waitForState(page, async () => {
               const fault = await pageFault(page, null, net, attemptNetStart);
               if (fault) return { fault };
-              if (page.url().includes(RESULTS_PATH) && await page.locator('[role="row"][data-journey-key]').count())
-                return { results: true };
-              if (page.url().includes(RESULTS_PATH) && /no flights (found|available)|no results found/i.test(await visibleText(page)))
-                return { empty: true };
+              const matchedResponse = matchingFlightResponse(flightResponses, query);
+              if (matchedResponse && await freshResultsMatch(page, query, matchedResponse.fares))
+                return { results: true, matchedResponse };
               return null;
             }, 45000);
             const resultPageEvidence = await evidence(page, dir, `results-attempt-${attempt + 1}`);
@@ -863,19 +1049,20 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                 { code: 'EVIDENCE_CAPTURE_FAILED' });
             await stage('results_rendered');
             await Promise.allSettled(responseReads);
-            const flightResponse = flightResponses.at(-1);
-            if (!flightResponse) throw Object.assign(new Error('Results appeared without a readable IndiGo flight-search response'),
+            // The prior result rows can remain visible while the edit search is
+            // loading. Require both this submit's exact response and its date
+            // in the rendered header, plus a visible row from that response.
+            const matched = state?.matchedResponse || matchingFlightResponse(flightResponses, query);
+            if (!matched) throw Object.assign(new Error('Results appeared without a readable matching IndiGo flight-search response'),
               { code: 'FARE_RESPONSE_UNVERIFIED' });
-            let responseFares;
-            try { responseFares = verifiedResponseFares(JSON.parse(flightResponse.body), query); }
-            catch (error) { throw Object.assign(error, { code: 'FARE_RESPONSE_UNVERIFIED' }); }
+            const { response: flightResponse, fares: responseFares } = matched;
             if (!responseFares.size) throw Object.assign(new Error('IndiGo response contained no route-matched fares with a valid price breakdown'),
               { code: 'FARE_RESPONSE_UNVERIFIED' });
             const responseFile = `flight-search-attempt-${attempt + 1}.json`;
             await fs.writeFile(path.join(dir, responseFile), flightResponse.body, { mode: 0o600 });
             const responseEvidence = { file: responseFile, sha256: sha256(flightResponse.body),
               capturedAt: flightResponse.capturedAt,
-              sourceUrl: 'https://api-prod-flight-skyplus6e.goindigo.in/v2/flight/search' };
+              sourceUrl: flightResponse.sourceUrl };
             result.evidence.push(responseEvidence);
             await stage('airline_response_verified');
             if (opts.allFlights)
@@ -894,6 +1081,8 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             failureCircuit.reset(selectedProxy.id);
             await stage('complete');
             await log('search_complete', { query, status: result.status, fares: result.fares.length });
+            resultsRoute = `${query.origin}-${query.destination}`;
+            reusablePage = page;
             break;
           } catch (error) {
             await Promise.race([Promise.allSettled(failureResponseReads), sleep(5000)]);
@@ -903,13 +1092,14 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             const failedResources = net.slice(attemptNetStart).filter(item => item.failed &&
               isCriticalPageResource(item.url, item.resourceType) &&
               item.proxyId === selectedProxy?.id).slice(-5);
+            const proxyConnectionFailure = proxyConnectionFault(failedResources, Boolean(selectedProxy?.proxy));
             const stalledResources = [...pendingResources.values()].slice(-10);
             const bridgeCertFailure = bridgeFailures.find(item =>
               /CertificateVerifyError|self.signed certificate|certificate verify failed|curl: \(60\)/i.test(item.message));
             const browserCertFailure = failedResources.find(item =>
               /ERR_CERT_|SEC_ERROR_|SSL_ERROR_/i.test(item.failed || ''));
             let actualCode = bridgeCertFailure || browserCertFailure ? 'TLS_TRUST_FAILURE' :
-              (/page\.goto:.*(?:NS_ERROR_NET_RESET|ERR_CONNECTION_RESET|ERR_HTTP2_PROTOCOL_ERROR)/s.test(error.message) ?
+              (isNavigationTransportFailure(error.message) ?
                 'SITE_NETWORK_FAILURE' :
               ['BOOKING_WIDGET_UNAVAILABLE', 'TIMEOUT'].includes(code) &&
               (failedResources.length || stalledResources.length) ? 'SITE_NETWORK_FAILURE' : code);
@@ -931,9 +1121,16 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             const resultsDocumentFault = stalledResultsDocumentFault(stalledResources);
             if (actualCode === 'RESULTS_UNVERIFIED' && resultsDocumentFault)
               actualCode = resultsDocumentFault.code;
-            if (diagnosticFault) actualCode = diagnosticFault.code;
+            if (diagnosticFault && flightHttpFaultSeen?.code !== 'SESSION_INVALID')
+              actualCode = diagnosticFault.code;
+            if (runtime?.closing) actualCode = 'COLLECTION_CANCELLED';
+            else if (proxyConnectionFailure && ![
+              'ACCESS_DENIED', 'CAPTCHA', 'SESSION_EXPIRED', 'SESSION_INVALID',
+              'RATE_LIMITED', 'TLS_TRUST_FAILURE'
+            ].includes(actualCode)) actualCode = proxyConnectionFailure.code;
             result.cause = { code: actualCode,
-              detail: flightHttpFaultSeen && actualCode === flightHttpFaultSeen.code ? flightHttpFaultSeen.detail :
+              detail: proxyConnectionFailure && actualCode === proxyConnectionFailure.code ? proxyConnectionFailure.detail :
+                flightHttpFaultSeen && actualCode === flightHttpFaultSeen.code ? flightHttpFaultSeen.detail :
                 diagnosticFault && actualCode === diagnosticFault.code ? diagnosticFault.detail :
                 observedFault && actualCode === observedFault.code ? observedFault.detail :
                 bridgeFlightFailure && actualCode === 'SITE_NETWORK_FAILURE' ?
@@ -945,10 +1142,31 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                 browserCertFailure ? `Browser certificate validation failed at ${browserCertFailure.url}: ${browserCertFailure.failed}` : error.message,
               stageUrl: page ? redactUrl(page.url()) : null, proxyId: selectedProxy?.id || null,
               failedResources, stalledResources, bridgeFailures: bridgeFailures.slice(-5), attempt: attempt + 1 };
-            attemptRecord.failure = { at: now(), failedAtStage: attemptRecord.stage,
+            const failureAt = now();
+            result.cause.failedAt = failureAt;
+            result.cause.failedAtStage = attemptRecord.stage;
+            if (diagnosticFault?.retryAfterSeconds !== undefined)
+              result.cause.retryAfterSeconds = diagnosticFault.retryAfterSeconds;
+            attemptRecord.failure = { at: failureAt, failedAtStage: attemptRecord.stage,
               code: actualCode, detail: result.cause.detail };
             await writeJson(path.join(dir, 'result.json'), result);
             if (page) result.evidence.push(await evidence(page, dir, `failure-attempt-${attempt + 1}`));
+            else if (['PROXY_EGRESS_UNVERIFIED', 'PROXY_EXIT_CHANGED'].includes(actualCode)) {
+              const captureErrorFile = `failure-capture-error-attempt-${attempt + 1}.json`;
+              const proxyServer = selectedProxy?.proxy?.server || '';
+              const captureError = { at: failureAt, stage: attemptRecord.stage,
+                attempt: attempt + 1, code: actualCode,
+                error: { name: error.name || 'Error', message: result.cause.detail },
+                proxyId: selectedProxy?.id || null,
+                proxyServerSha256: proxyServer ? sha256(proxyServer) : null,
+                searchPageCreated: false, searchPageEvidence: null,
+                egressCheckMayHaveUsedTemporaryPage: true };
+              const captureErrorText = JSON.stringify(captureError, null, 2) + '\n';
+              await fs.writeFile(path.join(dir, captureErrorFile), captureErrorText, { mode: 0o600 });
+              result.evidence.push({ captureErrorFile,
+                captureErrorSha256: sha256(captureErrorText), type: 'attempt_failure_capture',
+                capturedAt: failureAt });
+            }
             await log('search_failure', { query, ...result.cause });
             if (actualCode === 'CAPTCHA' && opts.captchaHandoff && !opts.headless && !handoffUsed && page) {
               handoffUsed = true;
@@ -960,21 +1178,30 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
             if (page && context && mayResetIndigoSession({ code: actualCode,
                 resetUsed: sessionResetUsed, attempt, retries: opts.retries,
                 browserEngine: opts.browserEngine, cdpUrl: opts.cdpUrl,
+                deferRetry: opts.retries === 0,
                 launcherOwned: process.env.INDIGO_LAUNCHER_OWNED === '1' })) {
               sessionResetUsed = true;
               try {
                 const clearedOrigins = await resetIndigoSiteSession(context, page, net);
                 await log('session_reset', { query, reason: actualCode, clearedOrigins,
                   attempt: attempt + 1 });
-                await sleep(2000 + Math.floor(Math.random() * 1000));
-                continue;
+                if (attempt < opts.retries) {
+                  await log('backoff', { milliseconds: RETRY_DELAY_MS, reason: actualCode });
+                  await waitForRetry(RETRY_DELAY_MS, { isCancelled: () => Boolean(runtime?.closing) });
+                  continue;
+                }
+                // The central queue owns the next attempt. Prepare an invalid
+                // owned session now, then release its browser during cooldown.
+                await log('session_reset_deferred', { query, reason: actualCode,
+                  retryAfterSeconds: RETRY_DELAY_MS / 1000 });
               } catch (resetError) {
+                if (resetError.code === 'COLLECTION_CANCELLED') throw resetError;
                 result.cause.resetFailure = resetError.message;
                 await log('session_reset_failed', { query, reason: actualCode,
                   detail: resetError.message });
               }
             }
-            if (['ACCESS_DENIED', 'CAPTCHA', 'SESSION_EXPIRED', 'SESSION_INVALID'].includes(actualCode)) {
+            if (['ACCESS_DENIED', 'CAPTCHA', 'SESSION_EXPIRED', 'SESSION_INVALID', 'RATE_LIMITED'].includes(actualCode)) {
               stopBatch = true;
               result.status = ['SESSION_EXPIRED', 'SESSION_INVALID'].includes(actualCode) ? 'failed' : 'blocked';
               break;
@@ -1010,12 +1237,12 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                 result.fares.length || attempt === opts.retries) {
               result.status = result.fares.length ? 'partial' : 'failed'; break;
             }
-            const delay = Math.min(30000, 2000 * 2 ** attempt) + Math.floor(Math.random() * 1000);
+            const delay = RETRY_DELAY_MS;
             await log('backoff', { milliseconds: delay, reason: actualCode });
-            await sleep(delay);
+            await waitForRetry(delay, { isCancelled: () => Boolean(runtime?.closing) });
           } finally {
             attemptRecord.finishedAt = now();
-            const diagnosticFile = `network-diagnostics-attempt-${attempt + 1}.json`;
+            const diagnosticFile = `network-diagnostics-attempt-${attemptRecord.number}.json`;
             if (diagnostics) {
               await diagnostics.close();
               const diagnostic = { available: diagnostics.available,
@@ -1026,9 +1253,13 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
                 sha256: sha256(diagnosticText), capturedAt: now() });
             }
             for (const [name, handler] of listeners) page?.off(name, handler);
-            if (!runtime) await page?.close().catch(() => {});
+            if (!runtime && attemptRecord.failure) {
+              await page?.close().catch(() => {});
+              reusablePage = null;
+              resultsRoute = null;
+            }
             await closeTlsBridge?.().catch(() => {});
-            if (!opts.cdpUrl) {
+            if (!opts.cdpUrl && attemptRecord.failure) {
               await context?.close().catch(() => {});
               context = null;
             }
@@ -1063,36 +1294,25 @@ export async function collectSearches(argv = process.argv.slice(2), runtime = nu
       manifest.searches.some(r => r.status === 'blocked') ? 'blocked' :
       manifest.searches.some(r => r.status === 'ok' || r.status === 'partial') ? 'partial' : 'failed';
   } catch (error) {
-    manifest.status = 'failed';
-    manifest.setupFailure = { at: now(), code: error.code || 'BROWSER_START_FAILED',
-      cause: error.message };
-    await log('setup_failure', manifest.setupFailure);
-    for (const [index, query] of opts.searches.entries()) {
-      const directory = path.join(root,
-        `${String(index + 1).padStart(2, '0')}-${query.origin}-${query.destination}-${query.travelDate}`);
-      await fs.mkdir(directory, { recursive: true });
-      const result = { query, startedAt: null, collectedAt: now(), status: 'failed',
-        cause: { code: manifest.setupFailure.code, detail: error.message },
-        fares: [], evidence: [], errors: [], attempts: [{ number: 1,
-          startedAt: manifest.startedAt, finishedAt: now(), stage: 'starting', stages: [],
-          failure: { at: now(), failedAtStage: 'starting', code: manifest.setupFailure.code, detail: error.message } }] };
-      const setupText = JSON.stringify(manifest.setupFailure, null, 2) + '\n';
-      await fs.writeFile(path.join(directory, 'setup-failure.json'), setupText, { mode: 0o600 });
-      await writeJson(path.join(directory, 'network.json'), []);
-      await writeJson(path.join(directory, 'page-errors.json'), []);
-      result.evidence.push({ file: 'setup-failure.json', type: 'setup_failure',
-        sha256: sha256(setupText), capturedAt: now() });
-      await log('search_failure', { query, ...result.cause });
-      manifest.searches.push(result);
-      await writeJson(path.join(directory, 'result.json'), result);
-    }
+    await recordRunFailure({ root, manifest, queries: opts.searches, error, log, setupComplete });
   } finally {
-    manifest.finishedAt = now();
-    await writeJson(path.join(root, 'manifest.json'), manifest);
+    if (backgroundSignalHandler) {
+      process.off('SIGTERM', backgroundSignalHandler);
+      process.off('SIGINT', backgroundSignalHandler);
+    }
     if (!opts.cdpUrl) await context?.close().catch(() => {});
     if (!runtime) {
       await anchorPage?.close().catch(() => {});
       await browser?.close().catch(() => {});
+    }
+    await directDisplay?.close().catch(() => {});
+    if (directDisplay) {
+      manifest.virtualDisplay = directDisplay.evidence;
+      await writeJson(path.join(root, 'virtual-display.json'), directDisplay.evidence);
+    }
+    manifest.finishedAt = now();
+    await writeJson(path.join(root, 'manifest.json'), manifest);
+    if (!runtime) {
       console.log(`RUN_DIR=${root}`);
       process.exitCode = manifest.status === 'ok' ? 0 : 2;
     }

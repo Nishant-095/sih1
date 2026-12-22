@@ -21,8 +21,9 @@ select **Collect fares**. **Use all nine routes** fills the same route set used
 by the sibling collectors. Exact saved dates can also be entered individually.
 The dashboard shows progress, verified fares, fare breakdowns, screenshots,
 airline responses, saved-run history and a Stop control. It runs one search at
-a time with a 20-second rest between searches. A temporary server or network
-failure may receive one delayed retry; every attempt stays recorded. Browser admission is shared with
+a time, grouping its dates in one browser with a 10-second minimum between
+date submissions. The standalone dashboard does not automatically retry a failed
+route session; the central scheduler owns configured retries and recovery. Browser admission is shared with
 the sibling collectors to avoid excessive simultaneous browser use.
 
 Background Chrome uses a separate virtual display, so no windows open on your
@@ -66,3 +67,17 @@ origin/destination, including when a stopover airport appears later in the text.
 
 See `LIVE-TEST-2026-11-04.md` for recorded test outcomes. The original failed runs
 are preserved even when a later fixed run succeeds.
+
+## Virtual display (Linux)
+
+Choose **Virtual display (Linux)** in the collector web panel, or pass `--background` to the collector command:
+
+```sh
+npm run collect -- --background --search DEL:BOM:2026-12-18
+```
+
+Use a future travel date. This mode runs a headed browser on its own Xvfb display and closes the browser before closing that display. It does not use your desktop display. Install Xvfb or set `AIRFARE_XVFB_PATH` to its executable; the mode reports an error when Xvfb is unavailable or the host is not Linux. Native headless (`--headless`) and visible headed modes remain available. A virtual display does not guarantee airline acceptance or hardware GPU acceleration.
+
+Route date collection keeps one browser and results page for each airport pair. The first date opens the homepage; later dates use **Modify Search** and change only the departure date. The dashboard and central scheduler group the route’s exact dates automatically, in date order, and close its browser before the next route. This works in native headless, visible, and virtual display modes.
+
+The default minimum between date submissions is 10 seconds (`--min-interval-ms` for the CLI). Each date saves its own response, page, screenshot and independently verified result. A failed or blocked date preserves earlier results and leaves later dates unsubmitted; the central scheduler retains eligible work for its configured five-minute recovery/retry. Reuse reduces page/browser startup work, while the airline still receives one fare search per date.

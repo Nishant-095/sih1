@@ -8,11 +8,12 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.contrib import messages
+from django.conf import settings
 from django.contrib.auth import get_user_model, login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.forms import UserCreationForm
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Avg, Min, Max, Q
 from django.http import JsonResponse, HttpResponse, FileResponse, Http404
 from django.shortcuts import render, redirect, get_object_or_404
@@ -20,11 +21,14 @@ from django.utils import timezone
 from django.views.decorators.http import require_GET
 from .models import Source, Route, Run, Task, Event, Quote, Schedule, Basket, Benchmark, Diagnostic, Audit, ApiKey, WorkerHeartbeat
 from .services.catalog import bootstrap
+from .services.recovery import resume_source_work, cooldown_seconds
 from .services.planning import create_run, retry_run, validate_plan, next_occurrence, integer
 from .services.analytics import index_series, analysis_data, backtest_report
 from .services.importing import save_basket, import_benchmarks
 from .services.policy import inspect_robots
-from .services.evidence import screenshot_path
+from .services.evidence import has_screenshot, screenshot_bytes, screenshot_path
+from .services.resources import collection_capacity
+from .services.csv_export import safe_csv_cell
 
 
 def api_access(write=False):
@@ -66,8 +70,13 @@ def setup(request):
         return HttpResponse('First-time setup is available only from this computer.', status=403)
     form = UserCreationForm(request.POST or None)
     if request.method == 'POST' and form.is_valid():
-        user = form.save(commit=False); user.is_staff = True; user.is_superuser = True; user.save()
-        bootstrap(); login(request, user)
+        with transaction.atomic():
+            # Another local setup request may have created the first owner
+            # while this request was validating its form.
+            if get_user_model().objects.filter(is_superuser=True).exists():
+                return redirect('login')
+            user = form.save(commit=False); user.is_staff = True; user.is_superuser = True; user.save()
+            bootstrap(); login(request, user)
         return redirect('panel')
     return render(request, 'desk/setup.html', {'form': form})
 
@@ -94,12 +103,18 @@ def source_json(source):
         'robots_checked_at': source.robots_checked_at,
         'robots_allowed': source.robots_report.get('allowed'),
         'paused_reason': source.paused_reason, 'min_interval': source.min_interval,
+        'auto_recover': source.auto_recover, 'recovery_next_at': source.recovery_next_at,
+        'recovery_failures': source.recovery_failures,
+        'recovery_cooldown_seconds': cooldown_seconds(max(1,source.recovery_failures)),
+        'recovery_probe_task_id': source.recovery_probe_task_id,
+        'recovery_check_running': bool(source.recovery_probe_task_id and source.recovery_probe_task.status == 'running'),
         'last_started_at': source.last_started_at, 'last_finished_at': source.last_finished_at}
 
 
 def run_json(run, detail=False):
     counts = dict(run.tasks.values('status').annotate(n=Count('id')).values_list('status', 'n'))
     result = {'id': str(run.pk), 'name': run.name, 'status': run.status, 'browser_mode': run.browser_mode,
+        'schedule_id': run.schedule_id,
         'created_at': run.created_at, 'started_at': run.started_at, 'finished_at': run.finished_at,
         'auto_retry': run.auto_retry, 'max_attempts': run.max_attempts, 'counts': counts,
         'task_count': sum(counts.values()), 'verified_count': counts.get('ok', 0) + counts.get('empty', 0),
@@ -140,6 +155,7 @@ def state(request):
         'stats': quotes, 'active_runs': [run_json(r, True) for r in active],
         'runs': [run_json(r) for r in Run.objects.all()[:20]], 'workers': workers,
         'scheduled': Schedule.objects.filter(enabled=True).count(),
+        'capacity': collection_capacity(settings.PANEL_SOURCE_WORKERS),
         'quality': list(Quote.objects.values('quality').annotate(count=Count('id'))),
         'today': timezone.localdate(), 'now': timezone.now(),
         'collection_days': len({timezone.localdate(t) for t in Quote.objects.values_list('collected_at', flat=True)}),
@@ -242,11 +258,11 @@ def export_quotes(request):
         'departure', 'arrival', 'currency', 'base_fare', 'taxes_fees', 'udf', 'convenience_fee',
         'displayed_total', 'full_total', 'quality', 'verified', 'quality_notes_json', 'components_json'])
     for q in quote_query(request).iterator():
-        writer.writerow([q.pk, q.fingerprint, q.task.run_id, q.task_id, q.source.name, q.source_id,
+        writer.writerow([safe_csv_cell(value) for value in [q.pk, q.fingerprint, q.task.run_id, q.task_id, q.source.name, q.source_id,
             q.route.origin, q.route.destination, q.carrier, q.flight, q.cabin, q.collected_at.isoformat(),
             timezone.localdate(q.collected_at), q.travel_date, q.window, q.departure, q.arrival,
             q.currency, q.base_fare, q.taxes_fees, q.udf, q.convenience_fee, q.total,
-            q.full_total, q.quality, q.task.evidence_verified, json.dumps(q.quality_notes), json.dumps(q.components)])
+            q.full_total, q.quality, q.task.evidence_verified, json.dumps(q.quality_notes), json.dumps(q.components)]])
     response = HttpResponse(output.getvalue(), content_type='text/csv')
     response['Content-Disposition'] = 'attachment; filename="apix-observations.csv"'
     return response
@@ -271,6 +287,16 @@ def analytics(request, kind):
 def schedules(request, schedule_id=None):
     if request.method == 'GET':
         return JsonResponse({'schedules': list(Schedule.objects.order_by('next_run_at').values())})
+    if request.method == 'DELETE' and schedule_id:
+        with transaction.atomic():
+            schedule = Schedule.objects.select_for_update().filter(pk=schedule_id).first()
+            if not schedule:
+                return JsonResponse({'error': 'Schedule not found.'}, status=404)
+            Audit.objects.create(actor=request.user, action='schedule.deleted', target=str(schedule.pk),
+                detail={'name': schedule.name, 'browser_mode': schedule.browser_mode,
+                    'preserved_runs': [str(pk) for pk in schedule.run_set.values_list('pk', flat=True)]})
+            schedule.delete()  # Run.schedule is SET_NULL; saved tasks and fares survive.
+        return JsonResponse({'id': schedule_id, 'deleted': True})
     if request.method != 'POST':
         return JsonResponse({'error': 'Method not allowed.'}, status=405)
     data = body(request)
@@ -301,6 +327,11 @@ def source_update(request, slug):
     data = body(request)
     if data.get('resume') is True:
         source.paused_reason = ''; source.paused_at = None
+        source.recovery_next_at = None; source.recovery_probe_task = None; source.recovery_failures = 0
+    if 'auto_recover' in data:
+        if not isinstance(data['auto_recover'], bool):
+            raise ValueError('Automatic block recovery must be true or false.')
+        source.auto_recover = data['auto_recover']
     if 'live_enabled' in data:
         if not isinstance(data['live_enabled'], bool):
             raise ValueError('Collector availability must be true or false.')
@@ -308,10 +339,13 @@ def source_update(request, slug):
             raise ValueError('A configured live adapter is required.')
         source.live_enabled = data['live_enabled']
     if 'min_interval' in data:
-        source.min_interval = max(integer(data['min_interval'], 'Launch interval', 20, 86400), source.robots_report.get('crawl_delay') or 20)
+        source.min_interval = max(integer(data['min_interval'], 'Launch interval', 10, 86400), source.robots_report.get('crawl_delay') or 10)
     source.full_clean(); source.save()
+    if data.get('resume') is True and source.live_enabled:
+        resume_source_work(source)
     Audit.objects.create(actor=request.user, action='collector.updated', target=source.pk,
-        detail={'live_enabled': source.live_enabled, 'paused_reason': source.paused_reason, 'min_interval': source.min_interval})
+        detail={'live_enabled': source.live_enabled, 'paused_reason': source.paused_reason,
+            'min_interval': source.min_interval, 'auto_recover': source.auto_recover})
     return JsonResponse(source_json(source))
 
 
@@ -369,7 +403,7 @@ def evidence(request, task_id):
         'verification': task.verification, 'attempts': list(task.attempts.values(
             'number', 'status', 'cause_code', 'cause_detail', 'started_at', 'finished_at', 'verification')),
         'external_task_id': task.external_id,
-        'screenshot_url': f'/api/v1/tasks/{task.pk}/screenshot/' if request.user.is_staff and screenshot_path(task) else None,
+        'screenshot_url': f'/api/v1/tasks/{task.pk}/screenshot/' if request.user.is_staff and has_screenshot(task) else None,
         'events': list(task.event_set.order_by('id').values('at', 'stage', 'message', 'severity'))})
 
 
@@ -378,9 +412,13 @@ def evidence(request, task_id):
 def screenshot(request, task_id):
     task = get_object_or_404(Task.objects.select_related('source', 'route'), pk=task_id)
     path = screenshot_path(task)
-    if not path:
-        raise Http404('A saved screenshot is not available.')
-    response = FileResponse(path.open('rb'), content_type='image/png')
+    if path:
+        response = FileResponse(path.open('rb'), content_type='image/png')
+    else:
+        payload = screenshot_bytes(task)
+        if not payload:
+            raise Http404('A saved screenshot is not available.')
+        response = HttpResponse(payload, content_type='image/png')
     response['Cache-Control'] = 'no-store, private'
     response['X-Content-Type-Options'] = 'nosniff'
     return response

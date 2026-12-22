@@ -23,8 +23,9 @@ WINDOWS = [1, 7, 15, 30, 45]
 def bootstrap():
     for slug, name, adapter, homepage in SOURCES:
         Source.objects.get_or_create(slug=slug, defaults={'name': name, 'adapter': adapter, 'live_enabled': True,
+            'min_interval': 10, 'auto_recover': True,
             'homepage': homepage, 'robots_url': homepage.rstrip('/') + '/robots.txt',
-            'modes': ['headless', 'headed', 'background'] if slug == 'spicejet' else ['headless', 'headed']})
+            'modes': ['headless', 'headed', 'background']})
     for slug, name, homepage in OTAS:
         Source.objects.get_or_create(slug=slug, defaults={'name': name, 'kind': 'ota',
             'homepage': homepage, 'robots_url': homepage.rstrip('/') + '/robots.txt', 'modes': [],
