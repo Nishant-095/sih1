@@ -1,9 +1,9 @@
 const $ = s => document.querySelector(s);
 const safe = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
 const labels = { ok:'Verified fares', empty:'No flights available', failed:'Failed', blocked:'Access blocked', queued:'Queued', running:'Searching', interrupted:'Interrupted', skipped:'Skipped' };
-const stages = { browser_ready:'Browser ready', homepage_loaded:'Booking page loaded', form_confirmed:'Route and date confirmed', search_submitted:'Waiting for airline results', evidence_verified:'Evidence verified', retry_wait:'Waiting before one retry' };
+const stages = { browser_ready:'Browser ready', homepage_loaded:'Booking page loaded', route_edit_opened:'Changing travel date', search_pacing:'Waiting for the next date search', form_confirmed:'Route and date confirmed', search_submitted:'Waiting for airline results', evidence_verified:'Evidence verified', retry_wait:'Waiting before one retry' };
 const presets = ['DEL-BOM','DEL-BLR','BOM-MAA','DEL-HYD','BLR-CCU','BLR-PNQ','BOM-BLR','DEL-CCU','DEL-MAA'];
-$('#offsets').innerHTML = [1,5,9,15,30,45].map(n => `<label><input type="checkbox" value="${n}" checked>+${n}</label>`).join('');
+$('#offsets').innerHTML = [1,7,15,30,45].map(n => `<label><input type="checkbox" value="${n}" checked>+${n}</label>`).join('');
 $('#presets').onclick = () => { $('#routes').value = presets.join('\n'); };
 let lastRender = '', latestStatus = '';
 async function api(url, options) { const r = await fetch(url, options); const d = await r.json(); if (!r.ok) throw Error(d.error || 'Request failed'); return d; }

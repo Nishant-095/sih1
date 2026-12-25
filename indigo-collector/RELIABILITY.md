@@ -22,7 +22,8 @@ succeed. Route and date are checked before submission.
 For Chromium, `network-diagnostics-attempt-N.json` records the IndiGo booking
 requests' start, path, method, HTTP status, protocol, remote IP, TLS protocol and
 issuer when available, plus Chrome's network or CORS failure reason. It never
-reads or saves request headers, cookies, POST bodies, or authentication tokens.
+stores raw authentication headers, cookie values, POST bodies, or tokens. Selected
+public request metadata and hashes are recorded for diagnosis.
 `network.json` continues to record the browser-independent request outcomes.
 The normal Chrome launcher also accepts opt-in `--netlog` for deeper transport
 diagnosis. Its private, bounded file remains outside the run evidence package;
@@ -46,13 +47,18 @@ not establish bot detection or a browser defect.
   A CDP-attached proxy is compared with a separate browser probe using the
   requested proxy. Different exits never share session cookies.
 - Searches are sequential with a configurable minimum interval. Transient
-  failures receive bounded backoff. A repeated matching network failure on the
+  failures receive bounded five-minute backoff. Explicit headless retries stay
+  headless. The central panel disables internal retry attempts and releases the
+  browser while its own five-minute queue waits. A repeated matching network failure on the
   only available exit opens a circuit after two observations and stops the
   batch. Remaining route/date requests are recorded as `skipped`.
-- HTTP 401/403 access denial and visible CAPTCHA stop immediately. A flight
+- HTTP 401/403 access denial, HTTP 429 and visible CAPTCHA stop immediately. The
+  current v3 API is included even when CORS hides the status from the page. A flight
   401 with `core:Token:Invalid` is `SESSION_INVALID`. In a collector-owned
   Chromium session, the collector clears IndiGo-only site data once and retries
-  if a retry is available; it stops on a repeat session failure. It never
+  if a retry is available; a central turn with internal retries disabled can
+  prepare that invalid session for the deferred attempt and then close its
+  browser. It stops on a repeat session failure. It never
   clears a separately attached Chrome session. HTTP 429 remains a rate-limit
   cause. Session expiry and genuine empty results have
   separate causes; neither is reported as a sold-out flight.
@@ -78,6 +84,10 @@ details HTML/screenshot, route, date, flight, base, tax, total, and SHA-256
 hashes. JSON checkpoints are written atomically as stages advance and after
 each fare, so an interrupted run retains its last recorded state. Evidence
 files are private to the current user by default.
+
+A fatal run error preserves completed search files. Interrupted inventories save
+their exact missing journey keys, and coverage references the response from the
+attempt that supplied the fares, so a retry cannot be checked against an older body.
 
 Run the read-only verifier against one or more completed run directories:
 

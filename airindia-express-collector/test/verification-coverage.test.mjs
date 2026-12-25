@@ -37,6 +37,19 @@ test('verification rejects duplicate saved journeys that replace another respons
   const result = { status: 'ok', query, collectedAt, submittedAt: '2026-10-27T10:00:00Z', evidence, fares };
   const verify = async () => { await fs.writeFile(path.join(dir, 'result.json'), JSON.stringify(result)); return verifySearch(dir); };
   assert.equal((await verify()).ok, true);
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'aix-evidence-canary-'));
+  t.after(() => fs.rm(outside, { recursive: true, force: true }));
+  const screenshot = path.join(dir, evidence.resultScreenshot.file);
+  const screenshotBytes = await fs.readFile(screenshot);
+  await fs.writeFile(path.join(outside, 'screenshot.png'), screenshotBytes);
+  await fs.unlink(screenshot);
+  await fs.symlink(path.join(outside, 'screenshot.png'), screenshot);
+  const symlinkReport = await verify();
+  assert.equal(symlinkReport.ok, false);
+  assert.match(symlinkReport.errors.join(' '), /missing|mismatch/i);
+  await fs.unlink(screenshot);
+  await fs.writeFile(screenshot, screenshotBytes);
+  assert.equal((await verify()).ok, true, 'restoring a regular evidence file remains verifiable');
   result.fares[0].evidence.rowHtml = 'row2.html';
   result.evidence.row1 = result.evidence.row2;
   assert.match((await verify()).errors.join(' '), /Row evidence does not match the saved journey/);
@@ -44,6 +57,25 @@ test('verification rejects duplicate saved journeys that replace another respons
   result.fares[0].evidence.rowHtml = 'row1.html';
   result.fares[1] = { ...result.fares[0], evidence: { rowHtml: 'row2.html' } };
   assert.match((await verify()).errors.join(' '), /duplicate journey identities/);
+  const tied = structuredClone(response);
+  tied.data.faresAvailable.tied = structuredClone(tied.data.faresAvailable.fare);
+  tied.data.faresAvailable.tied.fares[0].productClass = 'SM';
+  tied.data.results[0].trips[0].journeysAvailableByMarket['DEL|BOM'][0].fares.push({fareAvailabilityKey:'tied'});
+  await save('airlineResponse', 'response.json', JSON.stringify(tied));
+  await save('responseMetadata', 'metadata.json', JSON.stringify({host:'api.airindiaexpress.com',path:'/b2c-flightsearch/v4/fsa',method:'POST',status:200,contentType:'application/json',bodySha256:evidence.airlineResponse.sha256,bodyFile:'response.json',at:'2026-10-27T10:00:01Z'}));
+  result.fares = parseSearchResponse(tied, query, {cards:extractCardsFromHtml(row('one','IX101')+row('two','IX102'))}).fares.map((fare,i)=>({...fare,collectedAt,evidence:{rowHtml:`row${i+1}.html`}}));
+  assert.equal((await verify()).ok,true,'equal-priced bundles retain independently verifiable price evidence');
+  const removed = result.fares[0].matchingFareOptions.pop();
+  assert.match((await verify()).errors.join(' '), /differs from the response/);
+  result.fares[0].matchingFareOptions.push(removed);
+  for (const field of ['charges','cabin','amount','currency','operatingAirline']) {
+    result.fares[0][field] = field === 'charges' ? [{type:4,code:'UDF',amount:777}] : 'invented';
+    assert.match((await verify()).errors.join(' '), /unsupported fields/);
+    delete result.fares[0][field];
+  }
+  assert.equal((await verify()).ok,true);
+  result.fares[0].price.displayedTotal++;
+  assert.match((await verify()).errors.join(' '), /price differs|differs from the response/);
 });
 
 test('duplicate response identities cannot cover distinct page rows', () => {
@@ -78,7 +110,11 @@ test('the rendered fare selects its unique matching response option', () => {
   data.data.faresAvailable.cheap.totals.fareTotal = 110;
   data.data.faresAvailable.cheap.fares[0].passengerFares[0].fareAmount = 110;
   data.data.faresAvailable.cheap.fares[0].passengerFares[0].serviceCharges[0].amount = 100;
-  assert.throws(() => parseSearchResponse(data, query, { cards: rendered }), /does not uniquely match/);
+  const tied = parseSearchResponse(data, query, { cards: rendered }).fares[0];
+  assert.equal(tied.brand, null);
+  assert.equal(tied.fareAvailabilityKey, null);
+  assert.deepEqual(tied.price, {currency:'INR', displayedTotal:110});
+  assert.deepEqual(tied.matchingFareOptions.map(option=>option.brand), ['SM','LT']);
 });
 
 test('response selection skips stale matching-price results with different flight details', async () => {

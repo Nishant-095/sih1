@@ -5,6 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { chromium } from 'playwright';
 import { chromeExecutable } from './browser-path.mjs';
+import { assertVirtualDisplayEnv, backgroundDisplay } from './background-display.mjs';
 
 async function portReady(port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
@@ -50,7 +51,12 @@ async function waitForExit(child, timeoutMs) {
 }
 
 export async function openChromeSession({ profile, headless = false, proxy = null,
-  forceHttp1 = false, captureNetLog = false }) {
+  forceHttp1 = false, captureNetLog = false, background = false }) {
+  if (background && headless) throw new Error('Virtual display sessions are headed; do not combine with headless mode');
+  if (process.env.AIRFARE_CHROME_PROXY_SERVER) {
+    const { profileForRoute } = await import('../../central-panel/bridge/proxy-observation.mjs');
+    profile = profileForRoute(profile);
+  }
   if (proxy) {
     const parsed = new URL(proxy);
     if (!['http:', 'https:', 'socks5:'].includes(parsed.protocol) || parsed.username || parsed.password ||
@@ -75,15 +81,21 @@ export async function openChromeSession({ profile, headless = false, proxy = nul
   let chrome = null;
   if (active) throw new Error('Chrome profile is already running; stop it or choose another INDIGO_CHROME_PROFILE');
   const port = await availablePort();
+  let virtualDisplay = null;
   {
     await fs.rm(portFile, { force: true });
     await fs.rm(launcherPortFile, { force: true });
     if (netLogPath) fsSync.closeSync(fsSync.openSync(netLogPath, 'wx', 0o600));
     const errorLog = fsSync.openSync(path.join(profile, 'chrome-stderr.log'), 'a', 0o600);
     try {
+      if (background) {
+        virtualDisplay = await backgroundDisplay({ env: process.env, prefix: 'INDIGO' });
+        assertVirtualDisplayEnv(virtualDisplay.env);
+      }
       chrome = spawn(chromePath, [
         '--remote-debugging-address=127.0.0.1', `--remote-debugging-port=${port}`,
         `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+        ...(headless ? ['--disable-setuid-sandbox'] : ['--no-sandbox']), ...(background ? ['--ozone-platform=x11'] : []),
         ...(headless ? ['--headless=new', '--window-size=1440,900',
           '--force-device-scale-factor=1'] : []),
         ...(headlessUserAgent ? [`--user-agent=${headlessUserAgent}`] : []),
@@ -91,7 +103,10 @@ export async function openChromeSession({ profile, headless = false, proxy = nul
           '--net-log-duration=300'] : []),
         ...(forceHttp1 ? ['--disable-http2'] : []),
         ...(proxy ? [`--proxy-server=${proxy}`] : []), 'about:blank'
-      ], { stdio: ['ignore', 'ignore', errorLog] });
+      ], { stdio: ['ignore', 'ignore', errorLog], env: virtualDisplay?.env || process.env });
+    } catch (error) {
+      await virtualDisplay?.close().catch(() => {});
+      throw error;
     } finally { fsSync.closeSync(errorLog); }
     let chromeError = null;
     chrome.once('error', error => { chromeError = error; });
@@ -109,31 +124,41 @@ export async function openChromeSession({ profile, headless = false, proxy = nul
     } catch (error) {
       if (chrome.exitCode === null) chrome.kill('SIGTERM');
       if (!await waitForExit(chrome, 5000)) chrome.kill('SIGKILL');
+      await virtualDisplay?.close().catch(() => {});
       throw error;
     }
   }
-  let closed = false;
-  return { port, pid: chrome.pid, netLogPath, async close() {
-    if (closed) return;
-    closed = true;
+  let closing;
+  let session;
+  const close = () => closing ??= (async () => {
     // Chrome owns a persistent profile; only close a process this launcher started.
     if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
-      if (netLogPath) {
-        // Browser.close lets Chrome stitch its NetLog; SIGTERM leaves an .inprogress file.
-        try {
-          const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 3000 });
-          const session = await browser.newBrowserCDPSession();
-          await session.send('Browser.close').catch(() => {});
-        } catch { /* Fall back to the owned process below. */ }
-        if (!await waitForExit(chrome, 5000)) chrome.kill('SIGTERM');
-        if (!await waitForExit(chrome, 5000)) chrome.kill('SIGKILL');
-        await fs.chmod(netLogPath, 0o600).catch(() => {});
-      } else {
-        chrome.kill('SIGTERM');
-        if (!await waitForExit(chrome, 5000)) chrome.kill('SIGKILL');
-        await waitForExit(chrome, 5000);
-      }
+      // Browser.close lets Chrome exit cleanly before its owned display closes.
+      try {
+        const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 3000 });
+        const session = await browser.newBrowserCDPSession();
+        await session.send('Browser.close').catch(() => {});
+      } catch { /* Fall back to the owned process below. */ }
+      if (!await waitForExit(chrome, 5000)) chrome.kill('SIGTERM');
+      if (!await waitForExit(chrome, 5000)) chrome.kill('SIGKILL');
+      if (netLogPath) await fs.chmod(netLogPath, 0o600).catch(() => {});
     }
     await fs.rm(launcherPortFile, { force: true }).catch(() => {});
-  } };
+    await virtualDisplay?.close().catch(() => {});
+    if (background) {
+      process.off('SIGTERM', sigterm);
+      process.off('SIGINT', sigint);
+    }
+  })();
+  const sigterm = async () => { await session.close(); process.exit(143); };
+  const sigint = async () => { await session.close(); process.exit(130); };
+  if (background) {
+    process.once('SIGTERM', sigterm);
+    process.once('SIGINT', sigint);
+  }
+  session = { port, pid: chrome.pid, netLogPath,
+    virtualDisplay: virtualDisplay ? { display: virtualDisplay.display,
+      pid: virtualDisplay.pid, evidence: virtualDisplay.evidence, env: virtualDisplay.env } : null,
+    close };
+  return session;
 }

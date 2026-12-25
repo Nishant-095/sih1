@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { newSearchPage, keepOnlySearchPage, prepareSearchProfile } from './browser-tabs.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -8,6 +9,7 @@ import net from 'node:net';
 import { promisify } from 'node:util';
 import { chromium, firefox } from 'playwright';
 import { chromeExecutable } from './browser-path.mjs';
+import { backgroundDisplay, assertVirtualDisplayEnv } from './background-display.mjs';
 import { parseSearchResponse, extractCardsFromHtml, matchFaresToCards } from './parse.mjs';
 import { verifySearch } from './verify.mjs';
 import { installHttpTransport } from './http-transport.mjs';
@@ -26,6 +28,19 @@ export function retryDelayMs(lastLaunch, now, minIntervalMs, backoffMs) {
   return Math.max(backoffMs, minIntervalMs - (now - lastLaunch), 0);
 }
 
+function stopCode(cause) {
+  if (cause?.code === 'BATCH_STOPPED') {
+    const inherited = /^Not submitted after ([A-Z0-9_]+)/.exec(cause.detail || '');
+    if (inherited) return inherited[1];
+  }
+  return cause?.code || 'PREVIOUS_DATE_FAILED';
+}
+
+export function skippedAfter(query, cause) {
+  return { query, status: 'skipped', stage: null, attempt: null, fares: [],
+    cause: { code: 'BATCH_STOPPED', detail: `Not submitted after ${stopCode(cause)}` } };
+}
+
 export async function withDeadline(operation, milliseconds, label) {
   let timer;
   try {
@@ -38,12 +53,32 @@ export async function withDeadline(operation, milliseconds, label) {
 const pageText = page => withDeadline(page.locator('body').innerText({ timeout: 2500 }),
   3000, 'Read page state').catch(() => '');
 
+export async function dismissCookieConsent(page) {
+  const choices = [
+    [page.locator('#onetrust-consent-sdk').getByRole('button', { name: /^reject all$/i }), 'rejected_optional'],
+    [page.getByRole('button', { name: /^accept(?: all)?$/i }), 'accepted']
+  ];
+  for (const [buttons, choice] of choices) {
+    const button = buttons.filter({ visible: true }).first();
+    if (!await button.isVisible().catch(() => false)) continue;
+    await button.click({ timeout: 5000 });
+    await page.locator('.onetrust-pc-dark-filter').first().waitFor({ state: 'hidden', timeout: 5000 });
+    return choice;
+  }
+  return null;
+}
+
 export async function launchBrowser(profile, options) {
+  if (options.mode === 'background') assertVirtualDisplayEnv(options.browserEnv || process.env);
+  const proxy = process.env.AIRFARE_CHROME_PROXY_SERVER ?
+    await import('../../central-panel/bridge/proxy-observation.mjs') : null;
+  profile = proxy?.profileForRoute(profile) || profile;
+  if (options.browser === 'chrome') await prepareSearchProfile(profile);
   const browserExecutable = () => chromeExecutable({ chromiumExecutable: chromium.executablePath() });
   const userAgentProfile = options.userAgentProfile === 'chrome-compatible' ?
     await resolveUserAgentProfile(browserExecutable()) : null;
   const externalChrome = options.browser === 'chrome' && !options.proxy &&
-    (options.mode === 'headed' || options.browserLauncher === 'cdp');
+    (options.mode === 'headed' || options.mode === 'background' || options.browserLauncher === 'cdp');
   // Reuse the ordinary Chrome + local CDP transport already used by the
   // Air India collector. Browser sessions stay dedicated to this source.
   if (!externalChrome) {
@@ -52,10 +87,12 @@ export async function launchBrowser(profile, options) {
       ...(userAgentProfile ? { userAgent: userAgentProfile.userAgent } : {}),
       ...(options.browser === 'chrome' ? { executablePath: browserExecutable() } : {}),
       headless: options.mode === 'headless', viewport: { width: 1440, height: 900 },
-      ...(options.proxy ? { proxy: options.proxy } : {}),
-      ...(options.disableHttp2 ? { args: ['--disable-http2'] } : {})
+      ...(options.browser === 'chrome' ? { args: [...(proxy?.browserProxyArgs() || []), '--disable-setuid-sandbox', ...(options.mode === 'background' ? ['--ozone-platform=x11'] : []), ...(options.disableHttp2 ? ['--disable-http2'] : [])] } : {}),
+      ...(options.browserEnv ? { env: options.browserEnv } : {}),
+      ...(proxy ? proxy.browserProxyContextOptions() : options.proxy ? { proxy: options.proxy } : {})
     });
-    return { context, userAgentProfile, close: () => context.close() };
+    try { await proxy?.verifyBrowserProxy(context); } catch (error) { await context.close(); throw error; }
+    return { context, profile, userAgentProfile, close: () => context.close() };
   }
   const port = await new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -66,17 +103,30 @@ export async function launchBrowser(profile, options) {
     });
   });
   const chrome = spawn(browserExecutable(), [
+    ...(proxy?.browserProxyArgs() || []),
     `--user-data-dir=${profile}`, `--remote-debugging-port=${port}`,
     '--remote-debugging-address=127.0.0.1', '--no-first-run', '--no-default-browser-check',
+    ...(options.mode === 'headless' ? ['--disable-setuid-sandbox'] : ['--no-sandbox']),
     '--window-size=1440,900', ...(options.mode === 'headless' ? ['--headless'] : []),
+    ...(options.mode === 'background' ? ['--ozone-platform=x11'] : []),
     ...(userAgentProfile ? [`--user-agent=${userAgentProfile.userAgent}`] : []), ...(options.disableHttp2 ? ['--disable-http2'] : []), 'about:blank'
-  ], { stdio: 'ignore' });
+  ], { stdio: 'ignore', ...(options.browserEnv ? { env: options.browserEnv } : {}) });
   let launchError;
   chrome.on('error', error => { launchError = error; });
   const running = () => chrome.exitCode === null && chrome.signalCode === null;
   const exitCleanup = () => { if (running()) chrome.kill('SIGTERM'); };
-  const stopChrome = async () => {
+  const stopChrome = async (graceful = false) => {
     if (!running()) return;
+    // Browser.close initiates shutdown before the cookie store is flushed.
+    // Give the actual Chrome process time to exit before forcing its launcher.
+    if (graceful) {
+      await new Promise(resolve => {
+        let timer;
+        const done = () => {clearTimeout(timer); chrome.off('exit', done); resolve();};
+        chrome.once('exit', done);timer = setTimeout(done, 3000);
+      });
+      if (!running()) return;
+    }
     await new Promise(resolve => {
       let timer;
       const exited = () => { clearTimeout(timer); resolve(); };
@@ -88,8 +138,17 @@ export async function launchBrowser(profile, options) {
       }, 3000);
     });
   };
-  const sigterm = async () => { await stopChrome(); process.exit(143); };
-  const sigint = async () => { await stopChrome(); process.exit(130); };
+  let closeSession = stopChrome;
+  const sigterm = async () => {
+    await closeSession();
+    await options.onBackgroundDisplayClose?.();
+    process.exit(143);
+  };
+  const sigint = async () => {
+    await closeSession();
+    await options.onBackgroundDisplayClose?.();
+    process.exit(130);
+  };
   process.once('exit', exitCleanup);
   process.once('SIGTERM', sigterm);
   process.once('SIGINT', sigint);
@@ -107,16 +166,26 @@ export async function launchBrowser(profile, options) {
     }
     const context = browser?.contexts()[0];
     if (!context) throw new Error('Ordinary Chrome did not provide its dedicated persistent context.');
+    await proxy?.verifyBrowserProxy(context);
     let processEvidence = { pid: chrome.pid, evidenceSource: null, observedHeadlessArgument: null };
     if (process.platform === 'linux') {
       const commandLine = await fs.readFile(`/proc/${chrome.pid}/cmdline`, 'utf8').catch(() => null);
       if (commandLine) processEvidence = { pid: chrome.pid, evidenceSource: 'linux-proc-cmdline',
         observedHeadlessArgument: commandLine.split(/[\0\s]+/).find(argument => /^--headless(?:=|$)/.test(argument)) || null };
     }
-    return { context, userAgentProfile, processEvidence, close: async () => {
-      try { await withDeadline(browser.close(), 5000, 'Close ordinary Chrome'); }
-      finally { await stopChrome(); detachCleanup(); }
-    } };
+    let closing;
+    closeSession = () => closing ??= (async () => {
+      try {
+        await withDeadline((async () => {
+          const session = await browser.newBrowserCDPSession();
+          await session.send('Browser.close');
+        })(), 3000, 'Close owned browser window').catch(() => {});
+      } finally {
+        await withDeadline(browser.close(), 5000, 'Disconnect ordinary Chrome').catch(() => {});
+        await stopChrome(true); detachCleanup();
+      }
+    })();
+    return { context, profile, userAgentProfile, processEvidence, close: closeSession };
   } catch (error) { await stopChrome(); detachCleanup(); throw error; }
 }
 
@@ -135,11 +204,12 @@ export function proxyConfig(server, env = process.env) {
 export function parseArgs(args) {
   const options = { searches: [], mode: 'headless', browser: 'chrome', disableHttp2: false,
     output: path.join(root, 'runs'), profile: null, interactionDelayMs: 1800,
-    minIntervalMs: 20000, retries: 1, httpTransport: 'native', userAgentProfile: null, browserLauncher: null, proxy: proxyConfig(process.env.AIX_PROXY_SERVER) };
+    minIntervalMs: 10000, retries: 1, httpTransport: 'native', userAgentProfile: null, browserLauncher: null, proxy: proxyConfig(process.env.AIX_PROXY_SERVER) };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--headed') { options.mode = 'headed'; continue; }
     if (arg === '--headless') { options.mode = 'headless'; continue; }
+    if (arg === '--background') { options.mode = 'background'; continue; }
     if (arg === '--disable-http2') { options.disableHttp2 = true; continue; }
     if (arg === '--renew-session') { options.renewSession = true; continue; }
     if (arg === '--search') {
@@ -167,6 +237,13 @@ export function parseArgs(args) {
     else throw new Error(`Unknown option ${arg}`);
   }
   if (!options.searches.length || options.searches.length > 54) throw new Error('Provide 1–54 searches.');
+  const routeOrder = new Map();
+  for (const query of options.searches) {
+    const route = `${query.origin}-${query.destination}`;
+    if (!routeOrder.has(route)) routeOrder.set(route, routeOrder.size);
+  }
+  options.searches.sort((a, b) => routeOrder.get(`${a.origin}-${a.destination}`) - routeOrder.get(`${b.origin}-${b.destination}`) ||
+    a.travelDate.localeCompare(b.travelDate));
   if (!['chrome', 'firefox'].includes(options.browser)) throw new Error('--browser must be chrome or firefox.');
   if (options.disableHttp2 && options.browser !== 'chrome') throw new Error('--disable-http2 applies to Chrome only.');
   if (!Number.isInteger(options.interactionDelayMs) || options.interactionDelayMs < 0 || options.interactionDelayMs > 10000)
@@ -180,14 +257,15 @@ export function parseArgs(args) {
   const nativeHeadlessChrome = options.mode === 'headless' && options.browser === 'chrome' && !options.proxy;
   options.browserLauncher ??= nativeHeadlessChrome ? 'cdp' : 'playwright';
   options.userAgentProfile ??= nativeHeadlessChrome ? 'chrome-compatible' : 'native';
+  if (!['headless', 'headed', 'background'].includes(options.mode)) throw new Error('Browser mode must be headless, headed, or background.');
   if (!['native', 'chrome-compatible'].includes(options.userAgentProfile))
     throw new Error('--user-agent-profile must be native or chrome-compatible.');
   if (options.userAgentProfile === 'chrome-compatible' && (options.browser !== 'chrome' || options.mode !== 'headless' || options.proxy))
     throw new Error('chrome-compatible user-agent profile requires native headless Chrome without a proxy.');
   if (!['playwright', 'cdp'].includes(options.browserLauncher))
     throw new Error('--browser-launcher must be playwright or cdp.');
-  if (options.browserLauncher === 'cdp' && (options.browser !== 'chrome' || options.mode !== 'headless' || options.proxy))
-    throw new Error('cdp browser launcher requires native headless Chrome without a proxy.');
+  if (options.browserLauncher === 'cdp' && (options.browser !== 'chrome' || !['headless', 'background'].includes(options.mode) || options.proxy))
+    throw new Error('cdp browser launcher requires Chrome in headless or virtual-display mode without a proxy.');
   return options;
 }
 
@@ -412,17 +490,21 @@ async function openAirport(page, which, code, delayMs) {
     throw coded('FORM_MISMATCH', `${which} selection did not confirm ${code}.`);
 }
 
-async function chooseDate(page, travelDate, delayMs) {
-  const dateButton = page.locator('[aria-label="fc-booking-departure-date-aria-label"], [id^="date-input-"][id$="-trigger"]').filter({ visible: true }).first();
-  await dateButton.waitFor({ state: 'visible', timeout: 8000 });
-  await dateButton.click();
-  const label = dayAccessibleLabel(travelDate);
-  await page.getByRole('gridcell').first().waitFor({ state: 'visible', timeout: 5000 });
-  // AIX dates have role=gridcell and suffix state text (e.g. ", , ").
-  const day = page.getByRole('gridcell', { name: new RegExp(`^${label}(?:,|$)`) });
+export async function chooseDate(page, travelDate, delayMs, { calendarAlreadyOpen = false } = {}) {
+  if (!calendarAlreadyOpen) {
+    const dateButton = page.locator('[aria-label="fc-booking-departure-date-aria-label"], [id^="date-input-"][id$="-trigger"]').filter({ visible: true }).first();
+    await dateButton.waitFor({ state: 'visible', timeout: 8000 });
+    await dateButton.click();
+  }
+  const date = new Date(`${travelDate}T12:00:00Z`);
+  const label = calendarAlreadyOpen ? `${date.getUTCDate()} ${new Intl.DateTimeFormat('en-GB', { month: 'long', timeZone: 'UTC' }).format(date)} ${date.getUTCFullYear()}` : dayAccessibleLabel(travelDate);
+  const day = calendarAlreadyOpen ? page.getByRole('button', { name: new RegExp(`^${label}(?:\\s|$)`) }) :
+    page.getByRole('gridcell', { name: new RegExp(`^${label}(?:,|$)`) });
+  await (calendarAlreadyOpen ? page.locator('#calender-data .new-day[role="button"]').first() :
+    page.getByRole('gridcell').first()).waitFor({ state: 'visible', timeout: 5000 });
   for (let month = 0; month < 14; month++) {
     if (await day.isVisible().catch(() => false)) break;
-    const next = page.locator('[aria-label="fc-booking-date-selector-next-month"]')
+    const next = page.locator('[aria-label="fc-booking-date-selector-next-month"], #calender-data [data-next-month]')
       .filter({ visible: true }).first();
     if (!await next.isVisible().catch(() => false))
       throw coded('CALENDAR_NAVIGATION_FAILED', `AIX calendar did not expose ${label} or a next-month control.`);
@@ -434,7 +516,42 @@ async function chooseDate(page, travelDate, delayMs) {
   if (await day.isDisabled()) throw coded('DATE_UNAVAILABLE', `AIX calendar disabled ${label}.`);
   await sleep(delayMs);
   await day.click({ timeout: 8000 });
+  if (calendarAlreadyOpen) {
+    const end = Date.now() + 3000;
+    let selected = false;
+    while (Date.now() < end) {
+      selected = /\bselected\b/.test(await day.getAttribute('class').catch(() => ''));
+      if (selected) break;
+      await sleep(50);
+    }
+    if (!selected) throw coded('FORM_UNCONFIRMED', `Modify calendar did not select ${travelDate}.`);
+    await page.getByRole('button', { name: 'Done', exact: true }).filter({ visible: true }).click({ timeout: 5000 });
+  }
   return label;
+}
+
+export async function openResultsDateEditor(page, query, { timeoutMs = 12000 } = {}) {
+  const modify = page.locator('.flight-search-edit[role="button"]')
+    .filter({ hasText: /^Modify$/ }).first();
+  await modify.waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {
+    throw coded('DATE_EDIT_UNAVAILABLE', 'Air India Express results did not expose the observed Modify control.');
+  });
+  await modify.click({ timeout: timeoutMs });
+  const dialog = page.getByRole('dialog', { name: 'Modify trip sidebar', exact: true });
+  await dialog.waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {
+    throw coded('DATE_EDIT_UNAVAILABLE', 'Air India Express Modify did not reveal its observed trip sidebar.');
+  });
+  const routeText = await dialog.innerText();
+  if (!routeText.includes(`(${query.origin})`) || !routeText.includes(`(${query.destination})`))
+    throw coded('FORM_UNCONFIRMED', 'Modify did not preserve the requested route.');
+  const departure = dialog.locator('.modify-field-container').filter({ hasText: /^Departure/ }).first();
+  await departure.waitFor({ state: 'visible', timeout: timeoutMs });
+  await departure.click({ timeout: timeoutMs });
+  const day = page.locator('#calender-data .new-day[role="button"]').first();
+  await day.waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {
+    throw coded('DATE_EDIT_UNAVAILABLE', 'Air India Express Modify did not reveal its observed date calendar.');
+  });
+  return { calendarAlreadyOpen: true };
 }
 
 export function classifyPageState(text, network = []) {
@@ -464,8 +581,8 @@ export function shouldCaptureJsonBody({ submittedAt, responseAt, contentType, ho
     host === 'openair-california.airtrfx.com';
 }
 
-async function collectAttempt(context, query, directory, options, log, attempt) {
-  let page = await context.newPage();
+async function collectAttempt(context, query, directory, options, log, attempt, session = {}) {
+  let page = session.page || await newSearchPage(context);
   const openedPages = new Set([page]);
   const trackPage = opened => openedPages.add(opened);
   context.on('page', trackPage);
@@ -477,10 +594,17 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
   const role = raw => isObservedHost(raw) ? sourceRole(raw) : 'aix-booking-engine';
   const captureJobs = [];
   let submittedAt = null;
+  let searchClickedAt = null;
   let captureCount = 0;
   let fareCaptureCount = 0;
   const recordRequest = request => {
     const url = request.url();
+    const target = sanitizeUrl(url);
+    if (searchClickedAt && !submittedAt && request.method() === 'POST' &&
+        target.host === 'api.airindiaexpress.com' && target.path === '/b2c-flightsearch/v4/fsa') {
+      submittedAt = Date.now();
+      session.lastSubmittedAt = submittedAt;
+    }
     const dependency = verificationDependencyMetadata(url, { method: request.method(), resourceType: request.resourceType(),
       ...(request.failure() ? { failed: request.failure().errorText } : {}) });
     if (dependency) { network.push({ at: stamp(), ...dependency }); return; }
@@ -553,21 +677,25 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
   const stageLog = async value => { stage = value; await log('stage', { query, attempt, stage: value }); };
   try {
     await stageLog('browser_ready');
-    let home;
-    try { home = await withDeadline(page.goto(HOME, { waitUntil: 'commit', timeout: 45000 }),
-      46000, 'Navigate to official booking page'); }
-    catch (error) {
-      const state = classifyPageState(await pageText(page), network);
-      throw state ? coded(state.code, state.detail) : coded('SITE_NETWORK_FAILURE', error.message);
+    if (!session.page) {
+      let home;
+      try { home = await withDeadline(page.goto(HOME, { waitUntil: 'commit', timeout: 45000 }),
+        46000, 'Navigate to official booking page'); }
+      catch (error) {
+        const state = classifyPageState(await pageText(page), network);
+        throw state ? coded(state.code, state.detail) : coded('SITE_NETWORK_FAILURE', error.message);
+      }
+      await stageLog('homepage_commit');
+      if (home?.status() === 403) throw coded('ACCESS_DENIED', 'AIX booking page returned HTTP 403.');
+      await savePage(page, directory, `home-attempt-${attempt}`);
+    } else {
+      await stageLog('results_edit');
     }
-    await stageLog('homepage_commit');
-    if (home?.status() === 403) throw coded('ACCESS_DENIED', 'AIX booking page returned HTTP 403.');
-    await savePage(page, directory, `home-attempt-${attempt}`);
     const origin = airportFieldLocator(page, 'origin');
     const destination = airportFieldLocator(page, 'destination');
     const dateButton = page.locator('[aria-label="fc-booking-departure-date-aria-label"], [id^="date-input-"][id$="-trigger"]').filter({ visible: true }).first();
     const search = page.getByRole('button', { name: /^search$/i }).filter({ visible: true }).first();
-    for (let tick = 0; tick < 60; tick++) {
+    if (!session.page) for (let tick = 0; tick < 60; tick++) {
       const ready = await Promise.all([origin.isVisible().catch(() => false), destination.isVisible().catch(() => false),
         dateButton.isVisible().catch(() => false), search.isVisible().catch(() => false)]);
       if (ready.every(Boolean)) break;
@@ -582,26 +710,36 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
       await page.waitForTimeout(500);
     }
     await stageLog('form_ready');
-    const accept = page.getByRole('button', { name: /^accept$/i }).filter({ visible: true }).first();
-    if (await accept.isVisible().catch(() => false)) await accept.click({ timeout: 5000 });
-    const journeyType = page.locator('button[aria-label^="fc-booking-journey-type"]').filter({ visible: true }).first();
-    if (await journeyType.isVisible().catch(() => false) &&
-        !/one[ -]?way/i.test(await journeyType.getAttribute('aria-label') || '')) {
-      await journeyType.click();
-      await page.getByRole('option', { name: /^one[ -]?way$/i }).click();
+    if (!session.page) {
+      await dismissCookieConsent(page);
+      const journeyType = page.locator('button[aria-label^="fc-booking-journey-type"]').filter({ visible: true }).first();
+      if (await journeyType.isVisible().catch(() => false) &&
+          !/one[ -]?way/i.test(await journeyType.getAttribute('aria-label') || '')) {
+        await journeyType.click();
+        await page.getByRole('option', { name: /^one[ -]?way$/i }).click();
+      }
+      await sleep(options.interactionDelayMs);
+      await dismissCookieConsent(page);
     }
-    await sleep(options.interactionDelayMs);
-    await openAirport(page, 'origin', query.origin, options.interactionDelayMs);
-    await openAirport(page, 'destination', query.destination, options.interactionDelayMs);
-    await chooseDate(page, query.travelDate, options.interactionDelayMs);
+    if (!session.page) {
+      await openAirport(page, 'origin', query.origin, options.interactionDelayMs);
+      await openAirport(page, 'destination', query.destination, options.interactionDelayMs);
+    }
+    await chooseDate(page, query.travelDate, options.interactionDelayMs,
+      { calendarAlreadyOpen: Boolean(session.datePickerOpened) });
+    session.datePickerOpened = false;
     const formEvidence = await savePage(page, directory, `form-attempt-${attempt}`);
     await stageLog('form_confirmed');
     if (await search.isDisabled().catch(() => true)) throw coded('FORM_MISMATCH', 'Search stayed disabled after selecting route and date.');
 
-    submittedAt = Date.now();
+    const submitGap = options.minIntervalMs - (Date.now() - (session.lastSubmittedAt || 0));
+    if (session.lastSubmittedAt && submitGap > 0) await sleep(submitGap);
+    searchClickedAt = Date.now();
+    session.lastSubmittedAt = searchClickedAt;
     const popup = page.waitForEvent('popup', { timeout: 2500 }).catch(() => null);
     await search.click({ timeout: 8000 });
     page = await popup || page;
+    session.page = page;
     await stageLog('search_submitted');
     const deadline = Date.now() + RESULT_READINESS_MS;
     let terminalState = null;
@@ -693,12 +831,17 @@ async function collectAttempt(context, query, directory, options, log, attempt) 
     context.off('response', onResponse);
     context.off('page', trackPage);
     await Promise.allSettled(captureJobs);
-    await Promise.allSettled([...openedPages].map(opened =>
-      withDeadline(opened.close(), 5000, 'Close search page')));
+    session.page = page;
+    await keepOnlySearchPage(context, page);
   }
 }
 
 export async function collect(options) {
+  const routes = new Set(options.searches.map(query => `${query.origin}:${query.destination}`));
+  if (routes.size > 1) {
+    throw Object.assign(new Error('A browser session can collect dates for one route only.'),
+      { code: 'MIXED_ROUTES_IN_SESSION' });
+  }
   const id = `${stamp().replace(/[:.]/g, '-')}-${crypto.randomBytes(3).toString('hex')}`;
   const runDir = path.join(options.output, id);
   await fs.mkdir(runDir, { recursive: true, mode: 0o700 });
@@ -706,30 +849,45 @@ export async function collect(options) {
     ...(options.userAgentProfile === 'chrome-compatible' ? ['chrome-compatible'] : []), 'agent-1');
   const manifest = { id, startedAt: stamp(), finishedAt: null, source: HOME,
     sourceFingerprint: await sourceFingerprint(), browser: options.browser, browserMode: options.mode,
+    browserDisplay: options.mode === 'background' ? 'virtual' : options.mode === 'headless' ? 'headless' : 'desktop',
+    nativeHeadless: options.mode === 'headless', virtualDisplay: null,
     browserLauncher: options.browserLauncher || 'playwright',
     browserTransport: options.browser === 'chrome' && !options.proxy &&
-      (options.mode === 'headed' || options.browserLauncher === 'cdp') ?
+      (options.mode === 'headed' || options.mode === 'background' || options.browserLauncher === 'cdp') ?
       'external-chrome-cdp' : 'playwright-launch',
     userAgentProfile: options.userAgentProfile || 'native', userAgent: null, installedBrowserVersion: null,
     browserProcess: null,
     nativeHeadless: options.mode === 'headless',
     disableHttp2: options.disableHttp2, profile, interactionDelayMs: options.interactionDelayMs,
+    minIntervalMs: options.minIntervalMs, browserLifecycle: 'per_route',
     httpTransport: options.httpTransport === 'native' ? 'browser-native' : 'playwright-http1-forwarder',
     renewSessionRequested: Boolean(options.renewSession),
-    proxyConfigured: Boolean(options.proxy), networkName: await connectedNetworkName(),
+    proxyConfigured: Boolean(options.proxy || process.env.AIRFARE_CHROME_PROXY_SERVER), networkName: await connectedNetworkName(),
     searches: options.searches, status: 'running' };
   await writeJson(path.join(runDir, 'manifest.json'), manifest);
   console.log(`RUN_DIR=${runDir}`);
   const log = async (event, fields) => {
-    const record = { at: stamp(), event, ...fields };
+    const queryIndex = fields?.query ? options.searches.findIndex(query =>
+      query.origin === fields.query.origin && query.destination === fields.query.destination &&
+      query.travelDate === fields.query.travelDate) : -1;
+    const record = { at: stamp(), event, ...(queryIndex >= 0 ? { batchIndex: queryIndex + 1 } : {}), ...fields };
     await fs.appendFile(path.join(runDir, 'events.ndjson'), `${JSON.stringify(record)}\n`, { mode: 0o600 });
     console.log(JSON.stringify(record));
   };
   let browserSession;
   let context;
+  let display;
   try {
+    if (options.mode === 'background') {
+      display = await backgroundDisplay({ prefix: 'AIX' });
+      options.browserEnv = display.env;
+      options.onBackgroundDisplayClose = () => display.close();
+      manifest.virtualDisplay = display.evidence;
+      await writeJson(path.join(runDir, 'manifest.json'), manifest);
+    }
     await fs.mkdir(profile, { recursive: true, mode: 0o700 });
     browserSession = await launchBrowser(profile, options);
+    manifest.profile = browserSession.profile || profile;
     context = browserSession.context;
     if (browserSession.processEvidence) {
       manifest.browserProcess = browserSession.processEvidence;
@@ -745,8 +903,11 @@ export async function collect(options) {
       await log('session_renewed', { reason: 'explicit renewal of AIX cookies', profilePreserved: true });
     }
   } catch (error) {
+    await browserSession?.close().catch(() => {});
+    await display?.close().catch(() => {});
+    if (display) manifest.virtualDisplay = display.evidence;
     manifest.status = 'failed'; manifest.finishedAt = stamp();
-    manifest.stopReason = { code: 'BROWSER_START_FAILED', detail: error.message };
+    manifest.stopReason = { code: error.code || 'BROWSER_START_FAILED', detail: error.message };
     for (const [index, query] of options.searches.entries()) {
       const dir = path.join(runDir, `${String(index + 1).padStart(2, '0')}-${query.origin}-${query.destination}-${query.travelDate}`);
       await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -757,20 +918,50 @@ export async function collect(options) {
     return { runDir, manifest };
   }
   let stopped = false;
-  let lastSubmit = 0;
+  const session = { page: null };
   try {
     for (const [index, query] of options.searches.entries()) {
       const dir = path.join(runDir, `${String(index + 1).padStart(2, '0')}-${query.origin}-${query.destination}-${query.travelDate}`);
       await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-      const gap = options.minIntervalMs - (Date.now() - lastSubmit);
-      if (lastSubmit && gap > 0) await sleep(gap);
-      lastSubmit = Date.now();
+      if (stopped) {
+        const skipped = skippedAfter(query, manifest.stopReason || { code: 'BATCH_STOPPED' });
+        await writeJson(path.join(dir, 'result.json'), skipped);
+        await log('search_finished', { query, status: 'skipped', cause: skipped.cause, fareCount: 0 });
+        continue;
+      }
+      const previous = options.searches[index - 1];
+      if (previous && previous.origin === query.origin && previous.destination === query.destination) {
+        const previousDir = path.join(runDir, `${String(index).padStart(2, '0')}-${previous.origin}-${previous.destination}-${previous.travelDate}`);
+        const prior = JSON.parse(await fs.readFile(path.join(previousDir, 'result.json'), 'utf8').catch(() => 'null'));
+        if (prior?.status !== 'ok') {
+          const cause = stopCode(prior?.cause);
+          const skipped = skippedAfter(query, prior?.cause);
+          await writeJson(path.join(dir, 'result.json'), skipped);
+          await log('search_finished', { query, status: 'skipped', cause: skipped.cause, fareCount: 0 });
+          if (DENIALS.has(cause)) { stopped = true; manifest.status = 'blocked'; manifest.stopReason = prior.cause; }
+          continue;
+        }
+        try { session.datePickerOpened = (await openResultsDateEditor(session.page, query)).calendarAlreadyOpen; }
+        catch (error) {
+          const cause = { code: error.code || 'DATE_EDIT_UNAVAILABLE', detail: error.message };
+          const editEvidence = await savePage(session.page, dir, 'route-edit-failure').catch(() => null);
+          const denied = DENIALS.has(cause.code);
+          const failed = { query, status: denied ? 'blocked' : 'failed', stage: 'route_edit', fares: [], cause, collectedAt: stamp(),
+            ...(editEvidence ? { failureEvidence: editEvidence } : {}) };
+          await writeJson(path.join(dir, 'result.json'), failed);
+          await log('failure', { query, attempt: 1, stage: 'route_edit', cause });
+          await log('search_finished', { query, status: failed.status, cause, fareCount: 0 });
+          if (denied) { stopped = true; manifest.status = 'blocked'; manifest.stopReason = cause; }
+          continue;
+        }
+      } else session.page = null;
       let result;
       for (let attempt = 1; attempt <= 1 + (options.retries ?? 1); attempt++) {
         await log('search_start', { query, attempt });
-        result = await collectAttempt(context, query, dir, options, log, attempt);
+        result = await collectAttempt(context, query, dir, options, log, attempt, session);
         if (attempt === 1 + (options.retries ?? 1) || !['SITE_NETWORK_FAILURE', 'TIMEOUT', 'FORM_NOT_READY'].includes(result.cause?.code)) break;
-        const delayMs = retryDelayMs(lastSubmit, Date.now(), options.minIntervalMs,
+        session.page = null;
+        const delayMs = retryDelayMs(session.lastSubmittedAt || 0, Date.now(), options.minIntervalMs,
           6000 + crypto.randomInt(0, 1500));
         await log('backoff', { query, attempt, delayMs, cause: result.cause });
         if (result.stage === 'browser_ready' && result.cause?.code === 'SITE_NETWORK_FAILURE' &&
@@ -780,7 +971,6 @@ export async function collect(options) {
             profilePreserved: true });
         }
         await sleep(delayMs);
-        lastSubmit = Date.now();
       }
       await writeJson(path.join(dir, 'result.json'), result);
       if (result.status === 'ok') {
@@ -802,13 +992,17 @@ export async function collect(options) {
         for (const [n, pending] of options.searches.entries()) if (n > index) {
           const skipped = path.join(runDir, `${String(n + 1).padStart(2, '0')}-${pending.origin}-${pending.destination}-${pending.travelDate}`);
           await fs.mkdir(skipped, { recursive: true, mode: 0o700 });
-          await writeJson(path.join(skipped, 'result.json'), { query: pending, status: 'skipped', fares: [],
-            cause: { code: 'BATCH_STOPPED', detail: result.cause.code } });
+          await writeJson(path.join(skipped, 'result.json'), { query: pending, status: 'skipped', stage: null, attempt: null, fares: [],
+            cause: { code: 'BATCH_STOPPED', detail: `Not submitted after ${result.cause.code}` } });
         }
         break;
       }
     }
-  } finally { await withDeadline(browserSession.close(), 6000, 'Close browser session').catch(() => {}); }
+  } finally {
+    await withDeadline(browserSession.close(), 6000, 'Close browser session').catch(() => {});
+    await display?.close().catch(() => {});
+    if (display) manifest.virtualDisplay = display.evidence;
+  }
   if (!stopped) {
     const statuses = await Promise.all(options.searches.map(async (q, index) => {
       const dir = path.join(runDir, `${String(index + 1).padStart(2, '0')}-${q.origin}-${q.destination}-${q.travelDate}`);
@@ -822,8 +1016,9 @@ export async function collect(options) {
 }
 
 async function sourceFingerprint() {
-  const files = ['src/collect.mjs', 'src/parse.mjs', 'src/verify.mjs', 'src/browser-path.mjs',
-    'src/browser-admission.mjs', 'src/web-jobs.mjs', 'src/http-transport.mjs', 'src/user-agent-profile.mjs', 'package-lock.json'];
+  const files = ['src/collect.mjs', 'src/parse.mjs', 'src/verify.mjs', 'src/browser-path.mjs', 'src/browser-tabs.mjs',
+    'src/browser-admission.mjs', 'src/web-jobs.mjs', 'src/http-transport.mjs', 'src/user-agent-profile.mjs',
+    'src/background-display.mjs', 'package-lock.json'];
   const chunks = await Promise.all(files.map(file => fs.readFile(path.join(root, file))));
   return sha256(Buffer.concat(chunks));
 }

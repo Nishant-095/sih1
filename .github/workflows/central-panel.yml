@@ -1,0 +1,37 @@
+name: Django central panel
+on:
+  push:
+    paths: ['central-panel/**', '.github/workflows/central-panel.yml']
+  pull_request:
+    paths: ['central-panel/**', '.github/workflows/central-panel.yml']
+jobs:
+  central-panel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Django
+        run: python -m pip install -r central-panel/requirements.lock
+      - name: Django checks and workflow tests
+        working-directory: central-panel
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          python manage.py test desk.tests
+      - name: Install original collector dependencies
+        run: |
+          for package in indigo-collector airindia-collector airindia-express-collector akasa-collector spicejet-collector; do
+            npm ci --prefix "$package"
+          done
+      - name: Adapter protocol and JavaScript checks
+        working-directory: central-panel
+        run: |
+          node --check desk/static/desk/panel.js
+          node --check bridge/collector.mjs
+          node scripts/adapter-smoke.mjs

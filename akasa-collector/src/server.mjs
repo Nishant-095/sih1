@@ -9,8 +9,6 @@ const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '
 const webRoot = path.join(packageRoot, 'web');
 const runRoot = path.join(packageRoot, 'web-runs');
 const port = Number(process.env.AKASA_PORT || 8788);
-const manager = new JobManager({ root: runRoot, packageRoot });
-manager.on('error', error => console.error('Web job error:', error));
 
 function send(res, status, value) {
   const body = JSON.stringify(value);
@@ -40,10 +38,10 @@ async function file(res, filename, type, attachment = false) {
   res.end(contents);
 }
 
-async function route(req, res) {
-  const base = `http://127.0.0.1:${port}`;
+async function route(req, res, { requestPort, runRoot, manager }) {
+  const base = `http://127.0.0.1:${requestPort}`;
   const url = new URL(req.url || '/', base);
-  if (req.headers.host !== `127.0.0.1:${port}` && req.headers.host !== `localhost:${port}`)
+  if (req.headers.host !== `127.0.0.1:${requestPort}` && req.headers.host !== `localhost:${requestPort}`)
     return send(res, 403, { error: 'Local access only.' });
   if (['POST', 'DELETE'].includes(req.method) && req.headers.origin &&
       req.headers.origin !== base && req.headers.origin !== `http://localhost:${port}`)
@@ -103,16 +101,23 @@ async function route(req, res) {
       return send(res, run ? 200 : 409, run ? { run } : { error: 'No active run to cancel.' });
     }
     if (action === 'evidence' && req.method === 'GET' && taskId && filename) {
-      if (path.basename(filename) !== filename || !/^(?:home-attempt-\d+|form-attempt-\d+|failure-attempt-\d+|results-attempt-\d+|row-\d{3}|flight-search-attempt-\d+|result)\.(?:png|html|json)$/.test(filename))
+      if (path.basename(filename) !== filename || !/^(?:home-attempt-\d+|form-attempt-\d+|failure-attempt-\d+|results-attempt-\d+|row-\d{3}|flight-search-attempt-\d+|flight-request-attempt-\d+|empty-proof-attempt-\d+|result)\.(?:png|html|json)$/.test(filename))
         return send(res, 400, { error: 'Invalid evidence file.' });
       const run = await manager.get(id);
       const task = run?.tasks.find(item => item.id === taskId);
       if (!task?.runRoot) return send(res, 404, { error: 'Saved evidence is unavailable.' });
-      const expectedBase = path.resolve(runRoot, id);
-      const actualRun = path.resolve(task.runRoot);
-      if (!actualRun.startsWith(expectedBase + path.sep)) return send(res, 403, { error: 'Invalid run path.' });
-      const dir = path.join(actualRun, `01-${task.origin}-${task.destination}-${task.travelDate}`);
-      try { return await file(res, path.join(dir, filename), filename.endsWith('.png') ? 'image/png' :
+      try {
+        const canonicalRoot = await fs.realpath(runRoot);
+        const expectedPath = path.join(canonicalRoot, id);
+        const expectedBase = await fs.realpath(expectedPath);
+        if (expectedBase !== expectedPath) return send(res, 403, { error: 'Invalid run path.' });
+        const actualRun = await fs.realpath(path.resolve(task.runRoot));
+        if (!actualRun.startsWith(expectedBase + path.sep)) return send(res, 403, { error: 'Invalid run path.' });
+        const dir = await fs.realpath(path.join(actualRun, `01-${task.origin}-${task.destination}-${task.travelDate}`));
+        if (!dir.startsWith(actualRun + path.sep)) return send(res, 403, { error: 'Invalid evidence path.' });
+        const evidenceFile = await fs.realpath(path.join(dir, filename));
+        if (!evidenceFile.startsWith(dir + path.sep)) return send(res, 403, { error: 'Invalid evidence path.' });
+        return await file(res, evidenceFile, filename.endsWith('.png') ? 'image/png' :
         filename.endsWith('.json') ? 'application/json; charset=utf-8' : 'text/html; charset=utf-8',
         !filename.endsWith('.png')); }
       catch { return send(res, 404, { error: 'Evidence file not found.' }); }
@@ -132,15 +137,26 @@ async function route(req, res) {
   send(res, 404, { error: 'Not found.' });
 }
 
-const server = http.createServer((req, res) => {
-  route(req, res).catch(error => send(res, error.status || 500,
-    { error: error.status ? error.message : 'Server error. Check the terminal log.' }));
-});
-server.listen(port, '127.0.0.1', () => {
-  console.log(`Akasa local page: http://127.0.0.1:${port}`);
-  console.log(`Run evidence: ${runRoot}`);
-});
-for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
-  await manager.close();
-  server.close(() => process.exit(0));
-});
+export function createLocalServer({ manager: suppliedManager, runRoot: suppliedRunRoot = runRoot, requestPort = port } = {}) {
+  const activeManager = suppliedManager || new JobManager({ root: suppliedRunRoot, packageRoot });
+  activeManager.on('error', error => console.error('Web job error:', error));
+  const server = http.createServer((req, res) => {
+    route(req, res, { requestPort: server.address()?.port ?? requestPort, runRoot: suppliedRunRoot, manager: activeManager })
+      .catch(error => send(res, error.status || 500,
+        { error: error.status ? error.message : 'Server error. Check the terminal log.' }));
+  });
+  server.manager = activeManager;
+  return server;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const server = createLocalServer();
+  server.listen(port, '127.0.0.1', () => {
+    console.log(`Akasa local page: http://127.0.0.1:${port}`);
+    console.log(`Run evidence: ${runRoot}`);
+  });
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => {
+    await server.manager.close();
+    server.close(() => process.exit(0));
+  });
+}

@@ -11,6 +11,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "linkedom": "0.18.13",
     "playwright": "1.63.0"
   },
   "engines": {

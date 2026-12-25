@@ -73,12 +73,19 @@ export function parseSearchResponse(body, query, { cards } = {}) {
       card.origin === query.origin && card.destination === query.destination);
     if (matchingCards.length !== 1) throw fail('AIX journey has no unique exact-route rendered row.');
     const displayed = options.filter(option => close(option.price.displayedTotal, matchingCards[0].displayedTotal));
-    if (displayed.length !== 1) throw fail('AIX rendered fare does not uniquely match an airline fare option.');
+    if (!displayed.length) throw fail('AIX rendered fare does not uniquely match an airline fare option.');
+    // Different bundles can legitimately have the same displayed total. The
+    // total is verified, but the page alone cannot identify one bundle or its
+    // charge breakdown. Retain every candidate instead of inventing a choice.
+    const selected = displayed.length === 1 ? displayed[0] : {
+      price: {currency: data.currencyCode, displayedTotal: matchingCards[0].displayedTotal},
+      fareAvailabilityKey: null, brand: null, matchingFareOptions: displayed
+    };
     return { origin: query.origin, destination: query.destination, travelDate: query.travelDate,
       flight: flights.join(' + '), flights, departureDateTime: designator.departure,
       arrivalDateTime: designator.arrival, departureTime: designator.departure.slice(11, 16),
       arrivalTime: designator.arrival.slice(11, 16), stops: journey.stops,
-      journeyKey: journey.journeyKey, ...displayed[0] };
+      journeyKey: journey.journeyKey, ...selected };
   });
   return { fares, expectedJourneys: fares.length, schema: 'aix-fsa-v4-navitaire' };
 }

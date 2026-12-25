@@ -7,6 +7,21 @@ import { classifyFailure, createCdpFareNetworkCapture, waitForMatchingResults } 
 
 const executablePath = process.env.AIRINDIA_TEST_CHROME_PATH;
 
+test('booking token denial is captured before it becomes a flight-card timeout',async()=>{
+ const session=new EventEmitter();session.send=async()=>{};session.detach=async()=>{};
+ const submittedAt=new Date(Date.now()-1000).toISOString();
+ const capture=createCdpFareNetworkCapture({getSession:async()=>session,submittedAt:()=>submittedAt});
+ await capture.attach({});
+ session.emit('Network.requestWillBeSent',{requestId:'auth',wallTime:Date.now()/1000,request:{
+  url:'https://api.airindia.com/cbiz-booking/v2/prime/auth/token?private=secret',method:'POST'}});
+ session.emit('Network.responseReceivedExtraInfo',{requestId:'auth',statusCode:403,headers:{Authorization:'secret-auth'}});
+ session.emit('Network.loadingFailed',{requestId:'auth',errorText:'net::ERR_FAILED',corsErrorStatus:{corsError:'MissingAllowOriginHeader'}});
+ const network=[];await capture.flush(network);
+ assert.equal(classifyFailure(Object.assign(new Error('No cards'),{code:'RESULTS_NOT_RENDERED'}),network).code,'ACCESS_DENIED');
+ assert.doesNotMatch(JSON.stringify(network),/secret|Authorization|requestId/);
+ await capture.dispose();
+});
+
 function listen(server) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -270,4 +285,14 @@ test('CDP attachment, enable, and detach failures are bounded and fail open', as
   await stalled.flush([]);
   await stalled.dispose();
   assert.ok(Date.now() - secondStarted < 250, 'stalled CDP commands must not block collection cleanup');
+});
+
+test('central single-attempt turn defers the website retry button to a later airline pass',async()=>{
+  let clicks=0;
+  const page={evaluate:async()=>({ready:true,text:'Something went wrong',siteError:true,visibleChallenge:false}),
+    locator:()=>({isVisible:async()=>true,isEnabled:async()=>true,click:async()=>{clicks++;}})};
+  await assert.rejects(waitForMatchingResults(page,[],
+    {origin:'DEL',destination:'BOM',travelDate:'2026-12-01'},[],{allowSiteRetry:false}),
+    error=>error.code==='SITE_ERROR');
+  assert.equal(clicks,0);
 });

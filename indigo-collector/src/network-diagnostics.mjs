@@ -2,7 +2,14 @@ import { isIndigoUrl, isCriticalPageResource } from './faults.mjs';
 import crypto from 'node:crypto';
 
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
-const flightSearch = url => new URL(url).pathname === '/v2/flight/search';
+const flightSearch = url => {
+  try {
+    const parsed = new URL(url);
+    return (parsed.hostname === 'api-prod-flight-skyplus6e.goindigo.in' && parsed.pathname === '/v2/flight/search') ||
+      (parsed.hostname === 'api-prod-skyplus.goindigo.in' && parsed.pathname === '/flightsearch/v3/flight/search');
+  } catch { return false; }
+};
+const flightEvent = entry => flightSearch(entry.url);
 const headerMap = headers => Object.fromEntries(Object.entries(headers || {})
   .map(([name, value]) => [name.toLowerCase(), String(value)]));
 function requestShape(headers, postData) {
@@ -50,13 +57,20 @@ export async function observeNetwork(page) {
   const earlyHeaders = new Map();
   const rejectedRequests = new Set();
   const pendingBodies = [];
-  const add = entry => { if (events.length < 400) events.push({ at: new Date().toISOString(), ...entry }); };
+  const add = entry => {
+    if (events.length < 400) { events.push({ at: new Date().toISOString(), ...entry }); return; }
+    // Preserve flight-search evidence when page assets fill the diagnostics cap.
+    if (!flightEvent(entry)) return;
+    const replace = events.findIndex(item => !flightEvent(item));
+    events.splice(replace < 0 ? 0 : replace, 1, { at: new Date().toISOString(), ...entry });
+  };
   session.on('Network.requestWillBeSent', event => {
     const url = event.request?.url;
     if (url && isIndigoUrl(url) && isCriticalPageResource(url, event.type?.toLowerCase() || 'fetch')) {
       const request = { url: new URL(url).origin + new URL(url).pathname,
-        method: event.request.method };
+        method: event.request.method, requestId: event.requestId };
       requests.set(event.requestId, request);
+      if (requests.size > 500) requests.delete(requests.keys().next().value);
       add({ kind: 'request', ...request });
       if (flightSearch(url) && request.method === 'POST') {
         add({ kind: 'request_shape', ...request,
@@ -119,7 +133,9 @@ export async function observeNetwork(page) {
         } finally { clearTimeout(timeout); }
       })());
     }
-    requests.delete(requestId);
+    // Keep a bounded requestId index because ExtraInfo events may arrive after
+    // loadingFinished/loadingFailed and carry the only CORS-hidden HTTP status.
+    if (requests.size > 500) requests.delete(requests.keys().next().value);
     earlyHeaders.delete(requestId);
     rejectedRequests.delete(requestId);
   };

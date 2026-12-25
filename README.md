@@ -15,6 +15,11 @@ installation does not guarantee that an airline will return a fare.
 
 ## Choose a collector
 
+The new [Django central panel](central-panel/README.md) connects the five
+independent collectors with live worker monitoring, scheduling, safe rechecks,
+normalized observations and APIx analysis. It runs at http://127.0.0.1:8000/.
+A separate worker runs the collectors; controls are available on each collector page.
+
 | Collector | Local page | Source and operating-system setup |
 | --- | --- | --- |
 | IndiGo | http://127.0.0.1:8787/ | [indigo-collector/README.md](indigo-collector/README.md) |
@@ -43,7 +48,7 @@ This repository is public, so cloning it does not require GitHub credentials.
 Install Git for your operating system, then run:
 
 ```sh
-git clone https://github.com/nayan456123/airline-fare-collectors.git
+git clone https://github.com/Nishant-095/sih1.git
 ```
 
 Each collector has its own dependencies, local data folders, and server. Open

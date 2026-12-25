@@ -9,6 +9,16 @@ const profile = path.resolve(process.env.INDIGO_CHROME_PROFILE || path.join(pack
 
 const forceHttp1 = process.env.INDIGO_CHROME_HTTP1 === '1';
 const args = process.argv.slice(2);
+let collectorProcess = null;
+let requestedSignal = null;
+
+function forwardStop(signal) {
+  requestedSignal = signal;
+  if (collectorProcess && collectorProcess.exitCode === null && collectorProcess.signalCode === null)
+    collectorProcess.kill(signal);
+}
+process.once('SIGTERM', () => forwardStop('SIGTERM'));
+process.once('SIGINT', () => forwardStop('SIGINT'));
 
 function takeFlag(name) {
   const index = args.indexOf(name);
@@ -27,6 +37,8 @@ function takeOption(name) {
 async function main() {
   const captureNetLog = takeFlag('--netlog');
   const headless = takeFlag('--headless');
+  const background = takeFlag('--background');
+  if (headless && background) throw new Error('--background and --headless are mutually exclusive');
   if (args.includes('--cdp-url') || args.includes('--proxy-pool') || args.includes('--profile'))
     throw new Error('This launcher owns its Chrome session; use INDIGO_CHROME_PROFILE or npm run collect for --cdp-url, --proxy-pool, or --profile');
   const proxy = takeOption('--proxy') || process.env.INDIGO_PROXY_SERVER || null;
@@ -39,12 +51,20 @@ async function main() {
       throw new Error('Chrome launcher does not support proxy authentication; use npm run collect with --proxy');
   }
   if (!args.includes('--search')) throw new Error('At least one --search is required');
-  const chrome = await openChromeSession({ profile, headless, proxy, forceHttp1, captureNetLog });
+  const chrome = await openChromeSession({ profile, headless, background, proxy, forceHttp1, captureNetLog });
   const { port, netLogPath } = chrome;
-  const env = { ...process.env };
+  const env = { ...(chrome.virtualDisplay?.evidence ?
+    (chrome.virtualDisplay.env || process.env) : process.env) };
   env.INDIGO_LAUNCHER_OWNED = '1';
   env.INDIGO_BROWSER_CAPACITY_HELD = '1';
   if (headless) env.INDIGO_LAUNCHER_HEADLESS = '1';
+  if (background && chrome.virtualDisplay) {
+    env.INDIGO_BACKGROUND_DISPLAY_OWNER = 'collect-with-chrome';
+    env.INDIGO_VIRTUAL_DISPLAY_EVIDENCE = JSON.stringify(chrome.virtualDisplay.evidence);
+  } else {
+    delete env.INDIGO_BACKGROUND_DISPLAY_OWNER;
+    delete env.INDIGO_VIRTUAL_DISPLAY_EVIDENCE;
+  }
   delete env.INDIGO_PROXY_SERVER;
   delete env.INDIGO_PROXY_USERNAME;
   delete env.INDIGO_PROXY_PASSWORD;
@@ -54,19 +74,21 @@ async function main() {
   if (forceHttp1) console.log('CHROME_HTTP1_DIAGNOSTIC=true');
   if (netLogPath) console.log(`CHROME_NETLOG_PRIVATE=${netLogPath}`);
   try {
-    const collector = spawn(process.execPath,
+    collectorProcess = spawn(process.execPath,
       [path.join(packageRoot, 'src', 'collect.mjs'), ...args,
         ...(headless ? ['--headless'] : []), '--browser', 'chromium',
+        ...(background ? ['--background'] : []),
         '--profile', profile,
         ...(proxy ? ['--proxy', proxy] : []),
         ...(forceHttp1 ? ['--chrome-http1'] : []),
         '--cdp-url', `http://127.0.0.1:${port}`],
       { cwd: packageRoot, stdio: 'inherit', env });
+    if (requestedSignal) collectorProcess.kill(requestedSignal);
     const code = await new Promise((resolve, reject) => {
-      collector.once('error', reject);
-      collector.once('exit', (exitCode, signal) => resolve(signal ? 2 : exitCode ?? 2));
+      collectorProcess.once('error', reject);
+      collectorProcess.once('exit', (exitCode, signal) => resolve(signal ? 2 : exitCode ?? 2));
     });
-    process.exitCode = code;
+    process.exitCode = requestedSignal ? (requestedSignal === 'SIGINT' ? 130 : 143) : code;
   } finally {
     await chrome.close();
   }

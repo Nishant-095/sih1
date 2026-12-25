@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JobManager, OFFSETS, findAudioPython } from './web-jobs.mjs';
+import { resolveEvidenceFile } from './evidence-path.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webRoot = path.join(packageRoot, 'web');
@@ -101,13 +102,13 @@ async function route(req, res) {
       const run = await manager.get(id);
       const task = run?.tasks.find(item => item.id === taskId);
       if (!task?.runRoot) return send(res, 404, { error: 'Saved evidence is unavailable.' });
-      const expectedBase = path.resolve(runRoot, id);
-      const actualRun = path.resolve(task.runRoot);
-      if (!actualRun.startsWith(expectedBase + path.sep)) return send(res, 403, { error: 'Invalid run path.' });
-      const dir = path.join(actualRun, `01-${task.origin}-${task.destination}-${task.travelDate}`);
-      try { return await file(res, path.join(dir, filename), filename.endsWith('.png') ? 'image/png' :
+      try {
+        const evidenceFile = await resolveEvidenceFile({ runRoot, runId: id, taskRunRoot: task.runRoot,
+          taskDirectory: `01-${task.origin}-${task.destination}-${task.travelDate}`, filename });
+        return await file(res, evidenceFile, filename.endsWith('.png') ? 'image/png' :
         filename.endsWith('.json') ? 'application/json; charset=utf-8' : 'text/html; charset=utf-8',
-        !filename.endsWith('.png')); }
+        !filename.endsWith('.png'));
+      }
       catch { return send(res, 404, { error: 'Evidence file not found.' }); }
     }
     if (!action && req.method === 'GET') {

@@ -1,14 +1,14 @@
 import { DENIAL_CODES, retryableTasks, runHasDenial } from './retry-eligibility.js';
 
 const STAGES = [
-  ['browser_ready', 'Browser'], ['homepage_loaded', 'Homepage'],
+  ['browser_ready', 'Browser'], ['homepage_loaded', 'Homepage'], ['results_edit_ready', 'Date editor'],
   ['airports_ready', 'Airports'], ['form_confirmed', 'Route + date'],
   ['search_submitted', 'Submitted'], ['audio_captcha_solver', 'Access check'],
   ['results_rendered', 'Results'], ['airline_response_verified', 'Airline data'],
   ['fare_verified', 'Fare check'],
   ['complete', 'Complete']
 ];
-const OFFSETS = [1, 5, 9, 15, 30, 45];
+const OFFSETS = [1, 7, 15, 30, 45];
 const DENIALS = DENIAL_CODES;
 const $ = selector => document.querySelector(selector);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,

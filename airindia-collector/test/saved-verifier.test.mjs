@@ -81,6 +81,21 @@ test('saved search verifies complete response, page, and screenshot file hashes'
   assert.equal(report.evidenceIntegrityOk, true);
 });
 
+test('saved verifier rejects hash-matching evidence symlinks that point outside the search', async t => {
+  const { directory, result } = await savedEvidence(t);
+  const filename = result.evidence.resultScreenshot;
+  const linkedFile = path.join(directory, filename);
+  const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'airindia-canary-'));
+  t.after(() => fs.rm(outside, { recursive: true, force: true }));
+  const canary = path.join(outside, 'canary.png');
+  await fs.writeFile(canary, await fs.readFile(linkedFile));
+  await fs.unlink(linkedFile);
+  await fs.symlink(canary, linkedFile);
+  const report = await verifySearch(directory, result);
+  assert.equal(report.ok, false);
+  assert.match(report.errors.join(' '), /resultScreenshot file is missing/);
+});
+
 test('versioned response provenance rejects stale, missing, altered and foreign evidence', async t => {
   const { directory, result } = await savedEvidence(t);
   result.collectedAt = '2026-10-01T00:00:03.000Z';

@@ -159,7 +159,7 @@ a nonzero debugging port bound to `127.0.0.1`, and a compatible user agent.
 The collector reads the selected installed browser's own native headless user
 agent and changes only its `HeadlessChrome` token to `Chrome`, retaining its
 platform and native version reduction. Native client hints remain unchanged.
-No virtual display, site-code edits, webdriver overrides, TLS exceptions,
+This native headless mode uses no virtual display, site-code edits, webdriver overrides, TLS exceptions,
 proxy substitution, or copied visible-browser session is used.
 
 ```sh
@@ -202,9 +202,15 @@ run manifests. Searches use the current connection when no proxy is set.
 
 ## Collection and evidence
 
-The page accepts route pairs and the offered future-date offsets. It runs one
-browser worker at a time, with at least 20 seconds between task launches.
-Native headless Chrome is the default; visible mode and Firefox can be selected.
+The page accepts route pairs and the offered future-date offsets. For each
+route, one browser session searches T+1 on the booking page, then uses the
+results page's Modify trip sidebar for T+7, T+15, T+30, and T+45. Each date
+keeps its own saved result and independently checked evidence. A 10-second
+minimum separates fare-search submissions; the separate worker launch gap
+controls when a new route session starts. CAPTCHA, denial, rate limiting, and
+session expiry stop the route batch and leave later dates unsubmitted. The same
+flow is available in visible, native headless, and virtual-display browser
+modes. Native headless Chrome is the default; Firefox can also be selected.
 Terminal collection is also available, for example:
 
 ```sh
@@ -236,3 +242,21 @@ and independent verification must all agree.
 Run the local test suite with `npm test`.
 
 Visible Chrome and the default non-proxied headless Chrome use dedicated ordinary Chrome processes with loopback CDP. Explicit Playwright comparisons, Firefox, and configured proxy sessions use Playwright persistent contexts. Navigation, response capture, screenshots, and cleanup have bounded waits. A dashboard worker has a ten-minute outer deadline for both attempts and artifact cleanup and records its last stage if the browser stalls. These protections do not establish live fare success.
+
+## Equal-priced fare bundles
+
+When several airline bundles match the same displayed price, the collector
+retains that verified total with `matchingFareOptions`, and leaves the single
+brand, availability key and charge breakdown unknown. The independent verifier
+checks every retained candidate against the saved response. A price that matches
+no response option still fails verification.
+
+## Virtual display (Linux)
+
+Choose **Virtual display (Linux)** in the collector web panel, or pass `--background` to the collector command:
+
+```sh
+npm run collect -- --background --search DEL:BOM:2026-12-18
+```
+
+Use a future travel date. This mode runs a headed browser on its own Xvfb display and closes the browser before closing that display. It does not use your desktop display. Install Xvfb or set `AIRFARE_XVFB_PATH` to its executable; the mode reports an error when Xvfb is unavailable or the host is not Linux. Native headless (`--headless`) and visible headed modes remain available. A virtual display does not guarantee airline acceptance or hardware GPU acceleration.

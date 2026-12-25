@@ -9,6 +9,8 @@ test('Firefox uses a separate browser engine and cannot enter Chrome CDP mode', 
   assert.equal(parseArgs(search).externalChrome, true);
   assert.equal(parseArgs(search).userAgentProfile, 'chrome-compatible');
   assert.equal(parseArgs(search).disableHttp2, false, 'HTTP/2 remains enabled by default');
+  assert.equal(parseArgs([...search, '--background']).mode, 'background');
+  assert.equal(parseArgs([...search, '--background']).externalChrome, true);
   assert.equal(parseArgs([...search, '--disable-http2']).disableHttp2, true);
   assert.throws(() => parseArgs([...search, '--browser', 'firefox', '--disable-http2']),
     /available for Chrome only/);

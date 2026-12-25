@@ -8,7 +8,7 @@ const directory=path.resolve(process.argv[2] || '');
 if (!process.argv[2]) throw new Error('Usage: node scripts/verify-batch.mjs WEB_RUN_DIRECTORY');
 const job=JSON.parse(await fs.readFile(path.join(directory,'job.json')));
 const hash=crypto.createHash('sha256');
-for(const name of ['collect.mjs','parse.mjs','diagnostics.mjs','verify.mjs','browser-path.mjs','form.mjs','background-display.mjs']) hash.update(await fs.readFile(path.join(root,'src',name)));
+for(const name of ['collect.mjs','session-collector.mjs','parse.mjs','diagnostics.mjs','verify.mjs','browser-path.mjs','form.mjs','background-display.mjs','chrome-session.mjs','browser-tabs.mjs','user-agent-profile.mjs','browser-cleanup.mjs']) hash.update(await fs.readFile(path.join(root,'src',name)));
 const currentSourceFingerprint=hash.digest('hex');
 const checks=[];
 for(const task of job.tasks){

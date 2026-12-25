@@ -5,7 +5,7 @@ const STAGES = [
   ['results_rendered', 'Results'], ['fare_verified', 'Fare check'],
   ['complete', 'Complete']
 ];
-const OFFSETS = [1, 5, 9, 15, 30, 45];
+const OFFSETS = [1, 7, 15, 30, 45];
 const DENIALS = new Set(['ACCESS_DENIED', 'CAPTCHA', 'RATE_LIMITED', 'SESSION_EXPIRED', 'SESSION_INVALID']);
 const $ = selector => document.querySelector(selector);
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,

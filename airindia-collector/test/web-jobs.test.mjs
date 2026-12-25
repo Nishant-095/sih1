@@ -17,6 +17,11 @@ const waitUntil = async predicate => {
   }
 };
 
+test('plan accepts virtual display without changing the headless default', () => {
+  assert.equal(validatePlan({ routes: ['DEL-BOM'], offsets: [1] }).browserMode, 'headless');
+  assert.equal(validatePlan({ routes: ['DEL-BOM'], offsets: [1], browserMode: 'background' }).browserMode, 'background');
+});
+
 function siteErrorWorkerHarness(root, outcomes) {
   const children = [];
   const manager = new JobManager({ root, packageRoot: root, minLaunchGapMs: 0,
@@ -51,18 +56,18 @@ function siteErrorWorkerHarness(root, outcomes) {
 
 test('the route/date plan deduplicates inputs and caps work and agents', () => {
   const plan = validatePlan({ routes: ['DEL-BOM', 'del-bom', 'DEL-BLR'],
-    offsets: [5, 1, 5], concurrency: 2, browserMode: 'headed' },
+    offsets: [7, 1, 7], concurrency: 2, browserMode: 'headed' },
   new Date('2026-09-27T06:00:00Z'));
   assert.equal(plan.tasks.length, 4);
   assert.equal(plan.tasks[0].travelDate, '2026-09-28');
-  assert.equal(plan.tasks[1].travelDate, '2026-10-02');
+  assert.equal(plan.tasks[1].travelDate, '2026-10-04');
   assert.equal(plan.audioCaptchaSolver, false);
-  assert.throws(() => validatePlan({ routes: ['DEL-BOM'], offsets: [5],
+  assert.throws(() => validatePlan({ routes: ['DEL-BOM'], offsets: [7],
     browserMode: 'headless', audioCaptchaSolver: true }), /visible Chrome/);
   assert.throws(() => validatePlan({ routes: ['DEL-DEL'], offsets: [1] }), /Invalid route/);
   assert.throws(() => validatePlan({ routes: ['DEL-BOM'], offsets: [1], concurrency: 4 }), /Agents/);
-  assert.throws(() => validatePlan({ routes: Array.from({ length: 10 }, (_, i) =>
-    `DEL-${String.fromCharCode(65 + i)}AA`), offsets: [1, 5, 9, 15, 30, 45] }), /54/);
+  assert.throws(() => validatePlan({ routes: Array.from({ length: 11 }, (_, i) =>
+    `DEL-${String.fromCharCode(65 + i)}AA`), offsets: [1, 7, 15, 30, 45] }), /54/);
 });
 
 test('two consecutive SITE_ERROR results stop queued searches and preserve zero-fare failures', async () => {
@@ -70,7 +75,7 @@ test('two consecutive SITE_ERROR results stop queued searches and preserve zero-
   const { manager, children } = siteErrorWorkerHarness(root);
   try {
     const job = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR', 'DEL-MAA'],
-      offsets: [5], concurrency: 1, browserMode: 'headless' });
+      offsets: [7], concurrency: 1, browserMode: 'headless' });
     for (const index of [0, 1]) {
       await waitUntil(() => children.length === index + 1);
       const task = manager.jobs.get(job.id).tasks[index];
@@ -94,7 +99,7 @@ test('a successful search resets the consecutive SITE_ERROR circuit breaker', as
   const { manager, children } = siteErrorWorkerHarness(root);
   try {
     const job = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR', 'DEL-MAA', 'DEL-CCU', 'DEL-HYD'],
-      offsets: [5], concurrency: 1, browserMode: 'headless' });
+      offsets: [7], concurrency: 1, browserMode: 'headless' });
     const outcomes = ['SITE_ERROR', 'ok', 'SITE_ERROR', 'SITE_ERROR'];
     for (let index = 0; index < outcomes.length; index++) {
       await waitUntil(() => children.length === index + 1);
@@ -119,7 +124,7 @@ test('the SITE_ERROR breaker interrupts active peers and prevents later launches
   const { manager, children } = siteErrorWorkerHarness(root);
   try {
     const job = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR', 'DEL-MAA', 'DEL-CCU', 'DEL-HYD'],
-      offsets: [5], concurrency: 3, browserMode: 'headless' });
+      offsets: [7], concurrency: 3, browserMode: 'headless' });
     await waitUntil(() => children.length === 3);
     const tasks = manager.jobs.get(job.id).tasks;
     await children[0].complete('SITE_ERROR', tasks[0]);
@@ -150,7 +155,7 @@ test('the explicitly selected audio helper reaches the worker with its existing 
       child.kill = () => child.emit('close', null, 'SIGTERM'); return child;
     } });
   try {
-    const run = await manager.create({ routes: ['DEL-BOM'], offsets: [5], browserMode: 'headed', audioCaptchaSolver: true });
+    const run = await manager.create({ routes: ['DEL-BOM'], offsets: [7], browserMode: 'headed', audioCaptchaSolver: true });
     while (!started) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(run.audioCaptchaSolver, true);
     assert.ok(started.args.includes('--audio-captcha-solver'));
@@ -176,7 +181,7 @@ test('parallel workers have separate profiles and spaced launches', async () => 
   const manager = new JobManager({ root, packageRoot: root, minLaunchGapMs: 35, spawnWorker,
     memoryInfo: async () => ({ totalBytes: 16 * GIB, availableBytes: 12 * GIB }) });
   try {
-    const job = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR'], offsets: [1],
+    const job = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR'], offsets: [1, 7],
       concurrency: 2, browserMode: 'headless' });
     await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => reject(new Error('Two workers did not launch')), 1000);
@@ -191,7 +196,8 @@ test('parallel workers have separate profiles and spaced launches', async () => 
     assert.ok(starts.every(start => start.args.includes('--disable-http2')));
     assert.ok(starts.every(start => start.args.includes('--defer-verification')));
     const snapshot = await manager.get(job.id);
-    assert.deepEqual(snapshot.tasks.map(task => task.worker), [1, 2]);
+    assert.deepEqual(snapshot.tasks.map(task => task.worker), [1, 1, 2, 2]);
+    assert.deepEqual(starts.map(start => start.args.filter(arg => arg === '--search').length), [2, 2]);
     assert.equal(snapshot.browserMode, 'headless');
     assert.equal(snapshot.browserTransport, 'external-chrome-cdp');
     assert.equal(snapshot.disableHttp2, true);
@@ -213,6 +219,8 @@ test('dashboard transport flags and headless profiles are scoped to each job wit
   const scenarios = [
     { mode: 'headless', proxy: null, transport: 'external-chrome-cdp', flag: true, owned: true },
     { mode: 'headless', proxy: 'http://127.0.0.1:8080', transport: 'playwright-launch', flag: false, owned: false },
+    { mode: 'background', proxy: null, transport: 'external-chrome-cdp', flag: false, owned: false },
+    { mode: 'background', proxy: 'http://127.0.0.1:8080', transport: 'playwright-launch', flag: false, owned: false },
     { mode: 'headed', proxy: null, transport: 'external-chrome-cdp', flag: false, owned: false },
     { mode: 'headed', proxy: 'http://127.0.0.1:8080', transport: 'playwright-launch', flag: false, owned: false }
   ];
@@ -243,6 +251,8 @@ test('dashboard transport flags and headless profiles are scoped to each job wit
           assert.equal(started.some(arg => /cookie/i.test(arg)), false);
         } else if (scenario.proxy) {
           assert.ok(profile.includes(path.join('.session', 'web-agents')));
+        } else if (scenario.mode === 'background') {
+          assert.equal(profile, path.join(root, '.session', 'background'));
         } else {
           assert.equal(profile, path.join(root, '.session', 'headed'));
         }
@@ -275,7 +285,7 @@ test('requested worker concurrency is preserved without a RAM gate', async () =>
     } });
   try {
     const run = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR'],
-      offsets: [9], concurrency: 2 });
+      offsets: [15], concurrency: 2 });
     assert.equal(run.requestedConcurrency, 2);
     assert.equal(run.concurrency, 2);
     assert.equal(run.resourceNote, null);
@@ -291,7 +301,7 @@ test('requested worker concurrency is preserved without a RAM gate', async () =>
 
 test('admission does not inspect RAM or reject a batch for low memory', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'airindia-memory-refusal-'));
-  const plan = validatePlan({ routes: ['DEL-BOM'], offsets: [9], concurrency: 2 });
+  const plan = validatePlan({ routes: ['DEL-BOM'], offsets: [15], concurrency: 2 });
   const waiting = new JobManager({ root, packageRoot: root,
     memoryInfo: async () => ({ totalBytes: 5.2 * GIB, availableBytes: 1.6 * GIB }) });
   const critical = new JobManager({ root, packageRoot: root,
@@ -516,7 +526,7 @@ test('a failed worker exposes its saved failure evidence without a fare', async 
       return child;
     } });
   try {
-    const created = await manager.create({ routes: ['DEL-BOM'], offsets: [5],
+    const created = await manager.create({ routes: ['DEL-BOM'], offsets: [7],
       concurrency: 1, browserMode: 'headed' });
     const job = manager.jobs.get(created.id);
     while (job.tasks[0].status !== 'running') await new Promise(resolve => setTimeout(resolve, 5));
@@ -557,7 +567,7 @@ test('Stop interrupts the active worker and skips unsent searches', async () => 
     } });
   try {
     const created = await manager.create({ routes: ['DEL-BOM', 'DEL-BLR'],
-      offsets: [5], concurrency: 1, browserMode: 'headed' });
+      offsets: [7], concurrency: 1, browserMode: 'headed' });
     while (!launches) await new Promise(resolve => setTimeout(resolve, 5));
     const stopped = await manager.cancel(created.id);
     assert.equal(stopped.stopReason, 'USER_CANCELLED');
@@ -611,7 +621,7 @@ test('dashboard workers inherit the validated entry URL captured when a run star
       child.kill = () => child.emit('close', null, 'SIGTERM'); return child;
     } });
   try {
-    const run = await manager.create({ routes: ['DEL-BOM'], offsets: [5], browserMode: 'headless' });
+    const run = await manager.create({ routes: ['DEL-BOM'], offsets: [7], browserMode: 'headless' });
     while (!started) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(run.entryUrl, campaign);
     assert.equal(started[started.indexOf('--entry-url') + 1], campaign);
@@ -633,7 +643,7 @@ test('an invalid shared entry URL is rejected before any dashboard worker starts
   const manager = new JobManager({ root, packageRoot: root,
     spawnWorker: () => { launches++; throw new Error('worker must not launch'); } });
   try {
-    await assert.rejects(manager.create({ routes: ['DEL-BOM'], offsets: [5] }), /AIRINDIA_ENTRY_URL/);
+    await assert.rejects(manager.create({ routes: ['DEL-BOM'], offsets: [7] }), /AIRINDIA_ENTRY_URL/);
     assert.equal(launches, 0);
     assert.equal((await fs.readdir(root)).length, 0);
   } finally {

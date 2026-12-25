@@ -9,11 +9,19 @@ cd /path/to/airline-fare-collectors/indigo-collector
 ./start.sh
 ```
 
-Open **http://127.0.0.1:8787/** in your browser. Enter routes such as `DEL-BOM` and `DEL-BLR`, select any of T+1, T+5, T+9, T+15, T+30, or T+45, choose Visible Chrome or Headless Chrome, and click **Collect all flights**. The page shows each worker's progress and saved evidence. You can start a run whenever you want; there is no app-enforced daily quota. Its searches are paced and access denial/CAPTCHA stops the queue.
+Open **http://127.0.0.1:8787/** in your browser. Enter routes such as `DEL-BOM` and `DEL-BLR`, select any of T+1, T+7, T+15, T+30, or T+45, choose Visible Chrome or Headless Chrome, and click **Collect all flights**. Each route's selected dates run sequentially in one Chrome session, with separate progress and verified evidence for every date. You can start a run whenever you want; there is no app-enforced daily quota. Its searches are paced and access denial/CAPTCHA stops the queue.
+
+The first date uses the homepage's **Search** button. Later dates open the results page's **Modify Flight** dialog, change the date, and submit **Modify**. Each date requires a fresh matching airline response and rendered results before its fares are saved. Nine routes with five dates normally use nine route browsers and 45 fare searches; this reduces homepage visits while retaining the per-date requests and access checks.
 
 For a failed or interrupted card, click **Retry this search**. For a skipped card, click **Run this search**. This starts only that saved route and exact travel date in a new run, keeps the original evidence, and uses the original browser mode. If IndiGo denied access or the date has passed, start a new collection after the issue is resolved.
 
 The **Recent run** controls also offer **Retry failed searches** when the selected saved run has retryable future searches. It submits them together as one new batch, preserves the exact original dates and browser mode, and leaves the original run evidence intact. Access denial is never retried automatically. **Delete run** removes a selected finished run, including its fares, logs, and evidence, after an inline confirmation. Stop an active run before deleting it.
+
+Retries retain native headless mode when the original search was headless. Internal
+transient retries and explicit retry jobs wait five minutes; a supplied longer
+airline `Retry-After` is retained for the central recovery queue. New searches keep
+the operator's configured spacing. The central panel disables internal retries so
+that its deferred queue can release the browser during the wait.
 
 Keep the terminal running while using the page. Press **Ctrl+C** there to stop the server. If it is already running, open the URL; `./start.sh` will also tell you that it is already running.
 
@@ -143,14 +151,42 @@ Choose a future date. The script copies the same starting profile to two private
 
 ### Search pacing and access failures
 
-Console/dashboard searches have a 20-second launch gap **and a 20-second rest after a worker finishes**. After six launched searches, the scheduler rests for 90 seconds after the last worker finishes. These are conservative local settings, not published IndiGo limits. Timing is saved in `web-runs/.search-pacing.json`, so a new batch or server restart does not remove a pending rest. Queued searches display the next scheduled start. This affects console/dashboard jobs; independent CLI invocations are not coordinated by this scheduler.
+Console/dashboard route jobs have a 20-second launch gap **and a 20-second rest after a worker finishes** by default. Within a route, date searches have a 10-second minimum between actual flight-search submissions in all three browser modes. This interval includes the previous search's response, verification and date-edit time; it is not an additional 10-second delay after editing. Follow-up date edits use widget/session readiness checks without the initial form's artificial action pauses. The job records `dateSearchIntervalMs`, and each collector manifest records `minIntervalMs`. After six route jobs, the scheduler still rests for 90 seconds after the last worker finishes. These are local settings, not published IndiGo limits. Route launch/rest timing is saved in `web-runs/.search-pacing.json`, so a new batch or server restart does not remove a pending rest. Central-panel source intervals govern waits between route jobs. Independent CLI invocations default to 10 seconds and can set `--min-interval-ms`; they are not coordinated by this scheduler. Access-block retries in the central panel retain the five-minute cooldown.
 
 An HTTP 403 is an actual server rejection, even when Chrome reports a CORS `net::ERR_FAILED`. The collector preserves completed fares, stops the batch, and labels unsent searches as skipped. It does not rotate proxies or retry a denied request. CDP diagnostics now save request/header shape, body hashes, public rejection metadata, and the real HTTP status without saving raw authorization values or cookies. Pacing reduces request pressure; it cannot guarantee that the airline will accept every future search.
 
 Live check on 9 October 2026 after the worker change: **Headless Chrome (persistent session)** completed four console searches across DEL–BOM and DEL–BLR, for 10 October and 23 November, saving **259 verified fare records**. All four used one Chrome process and worker session, with separate page/response evidence per query. A controlled diagnostic comparison also succeeded in both modes from copies of the same starting profile. This verifies the tested batch, not a long-term acceptance rate. See [the current evidence report](docs/headless-worker-2026-10-09.md); [the earlier diagnosis](docs/reliability-2026-10-09.md) records the prior HTTP 403 failures.
+
+Live route-edit check on 29 November 2026: native headless Chrome completed all five DEL–BOM windows (T+1, T+7, T+15, T+30, T+45), saving **318 independently verified fares**. It used one collector homepage navigation, four date edits, and five HTTP 200 flight-search responses; the owned browser exited afterward. This validates one route's five-date flow. Earlier tests also encountered HTTP 403, so it does not establish an acceptance rate for a full 45-search batch.
 
 Calendar recovery: the collector accepts an exact date already selected, checks the two visible month headings before navigating, clicks the date's calendar button, and, if the next-month arrow does not move, selects the last day of the right-hand month and reopens the picker. A browser test covers the stalled-arrow path. The 9 October headless worker batch also verified live T+45 searches on 23 November for both DEL–BOM and DEL–BLR. Failed searches remain failures, not sold-out results.
 
 ## Shared browser admission
 
 Console/API jobs share browser slots with the other airline collectors installed on this computer. Below 8 GiB RAM, all three can accept jobs at the same time, but browser searches run one at a time and queued jobs display a waiting notice. At 8 GiB or more, at most three workers run across the collectors. Completed workers release admission; surviving workers retain their slot after a server crash. This prevents simultaneous browser pressure, not airline network errors or access challenges. Direct command-line collection is outside this console scheduler.
+
+## Virtual display (Linux)
+
+Choose **Virtual display (Linux)** in the collector web panel, or pass `--background` to the collector command:
+
+```sh
+npm run collect:chrome -- --background --search DEL:BOM:2026-12-18
+```
+
+Use a future travel date. This mode runs a headed browser on its own Xvfb display and closes the browser before closing that display. It does not use your desktop display. Install Xvfb or set `AIRFARE_XVFB_PATH` to its executable; the mode reports an error when Xvfb is unavailable or the host is not Linux. Native headless (`--headless`) and visible headed modes remain available. A virtual display does not guarantee airline acceptance or hardware GPU acceleration.
+
+### Verified cabin fares
+
+The all-flights collector saves the lowest displayed **Economy** fare and the
+lowest displayed **Business** fare separately for each journey when offered.
+It checks each labelled page card against the matching response's `FareClass`,
+product, flight and price breakdown. Product letters such as `B` or `J` do not
+establish cabin. Missing or mismatched cabin cards make coverage incomplete.
+The route/date Edit flow is unchanged.
+
+Older generic starting-fare records can be classified from their original hashed
+row HTML and response using the central panel's `repair_indigo_cabins` command.
+It defaults to a dry run; `--apply` saves only evidence-backed corrections.
+Original collector artifacts, collection timestamps, prices and quality flags
+remain intact. Unknown cabins stay excluded from Economy-only backtesting, and
+Business fares remain a separate cabin.

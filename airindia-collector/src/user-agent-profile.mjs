@@ -10,7 +10,8 @@ export function chromeCompatibleUserAgent(nativeUserAgent, browserVersion) {
 }
 
 export async function resolveUserAgentProfile(executablePath) {
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const browser = await chromium.launch({ executablePath, headless: true,
+    args: ['--disable-setuid-sandbox'] });
   try {
     const page = await browser.newPage();
     const nativeUserAgent = await page.evaluate(() => navigator.userAgent);

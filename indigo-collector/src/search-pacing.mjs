@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+export const DEFAULT_DATE_INTERVAL_MS = 10000;
+
 // Conservative local pacing, not a claim about IndiGo's unpublished limits.
 // Keep this outside individual runs so new batches/restarts cannot reset it.
 export class SearchPacing {
@@ -46,6 +48,14 @@ export class SearchPacing {
     if (!reference || now - reference >= this.burstRestMs) this.state.burstCount = 0;
     this.state.lastLaunchAt = now;
     this.state.burstCount++;
+    await this.persist();
+  }
+
+  async dispatched(now = Date.now()) {
+    // started() durably reserves this launch before the scheduler calls spawn.
+    // Anchor spacing to the real dispatch after a potentially slow disk write,
+    // without counting this browser a second time toward the burst limit.
+    this.state.lastLaunchAt = now;
     await this.persist();
   }
 

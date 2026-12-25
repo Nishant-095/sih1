@@ -1,13 +1,20 @@
-const STAGES = [
-  'browser_ready', 'homepage_loaded', 'widget_ready', 'route_date_confirmed',
-  'search_submitted', 'results_rendered', 'airline_response_verified',
-  'fare_verified', 'complete'
-];
+const TRANSITIONS = new Map([
+  ['start', ['browser_ready']],
+  ['browser_ready', ['homepage_loaded', 'edit_widget_ready']],
+  ['homepage_loaded', ['widget_ready']],
+  ['widget_ready', ['route_date_confirmed']],
+  ['edit_widget_ready', ['route_date_confirmed']],
+  ['route_date_confirmed', ['search_submitted']],
+  ['search_submitted', ['results_rendered']],
+  ['results_rendered', ['airline_response_verified']],
+  ['airline_response_verified', ['fare_verified']],
+  ['fare_verified', ['complete']]
+]);
 
 export function advanceStage(attempt, stage, at = new Date().toISOString()) {
-  const next = attempt.stages.length;
-  if (STAGES[next] !== stage)
-    throw new Error(`Invalid search transition: ${attempt.stages.at(-1)?.stage || 'start'} -> ${stage}`);
+  const previous = attempt.stages.at(-1)?.stage || 'start';
+  if (!TRANSITIONS.get(previous)?.includes(stage))
+    throw new Error(`Invalid search transition: ${previous} -> ${stage}`);
   attempt.stages.push({ stage, at });
   attempt.stage = stage;
   return attempt.stages.at(-1);
@@ -16,7 +23,10 @@ export function advanceStage(attempt, stage, at = new Date().toISOString()) {
 function resourceKind(url) {
   try {
     const parsed = new URL(url);
-    if (parsed.pathname === '/v2/flight/search') return 'flight_search';
+    if ((parsed.hostname === 'api-prod-flight-skyplus6e.goindigo.in' &&
+        parsed.pathname === '/v2/flight/search') ||
+        (parsed.hostname === 'api-prod-skyplus.goindigo.in' &&
+        parsed.pathname === '/flightsearch/v3/flight/search')) return 'flight_search';
     if (/\/bw-(?:main|additional)\.json|\/v1\/setting\/indigowidgets/.test(parsed.pathname))
       return 'booking_widget';
     if (parsed.hostname === 'www.goindigo.in' &&

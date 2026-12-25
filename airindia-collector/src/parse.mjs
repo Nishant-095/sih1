@@ -58,15 +58,29 @@ export function parseSearchResponse(body, query) {
     if (!bounds.length) fail('An exact-route flight has no INR fare');
     const best = bounds.reduce((left, right) =>
       right.aiUnitPrice.value < left.aiUnitPrice.value ? right : left);
-    let cabin;
+    let cabin, segmentCabins;
     if (best.availabilityDetails !== undefined) {
       const availability = best.availabilityDetails;
+      const byFlight = new Map(Array.isArray(availability)
+        ? availability.map(item => [item?.flightId, item]) : []);
       if (!Array.isArray(availability) || availability.length !== details.segments.length ||
-          details.segments.some(segment => !availability.some(item => item.flightId === segment.flightId)) ||
-          availability.some(item => !cabinNames[item.cabin]) ||
-          new Set(availability.map(item => item.cabin)).size !== 1)
+          byFlight.size !== availability.length ||
+          details.segments.some(segment => !byFlight.has(segment.flightId)) ||
+          availability.some(item => !cabinNames[item?.cabin]))
         fail('The lowest fare has ambiguous or unmappable cabin availability');
-      cabin = cabinNames[availability[0].cabin];
+      if (new Set(availability.map(item => item.cabin)).size === 1) {
+        cabin = cabinNames[availability[0].cabin];
+      } else {
+        // A connection can legitimately combine cabins. The page calls this
+        // "Mixed Classes" even when its selectable column says Economy.
+        cabin = 'mixed';
+        segmentCabins = details.segments.map((item, index) => ({
+          flight: `${segments[index].marketingAirlineCode} ${segments[index].marketingFlightNumber}`,
+          origin: segments[index].departure.locationCode,
+          destination: segments[index].arrival.locationCode,
+          cabin: cabinNames[byFlight.get(item.flightId).cabin]
+        }));
+      }
     }
     const prices = best.prices?.totalPrices;
     if (!Array.isArray(prices) || prices.length !== 1)
@@ -94,6 +108,7 @@ export function parseSearchResponse(body, query) {
         count + (Array.isArray(segment.stops) ? segment.stops.length : 0), 0),
       fareFamilyCode: best.fareFamilyCode || null,
       ...(cabin ? { cabin } : {}),
+      ...(segmentCabins ? { segmentCabins } : {}),
       price: { currency: 'INR', displayedTotal, base: price.base,
         taxesAndFees: price.totalTaxes, taxComponents,
         unitemizedTaxesAndFees: price.totalTaxes - itemized,
@@ -106,20 +121,35 @@ export function parseSearchResponse(body, query) {
   return fares;
 }
 
+function hiddenInSavedHtml(node) {
+  for (let current = node; current; current = current.parentElement) {
+    if (current.matches('.ai-pb-hidden-content,[hidden],[aria-hidden="true"]') ||
+        /(?:^|;)\s*(?:display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b)/i
+          .test(current.getAttribute('style') || '')) return true;
+  }
+  return false;
+}
+
 export function extractCardsFromHtml(html) {
   const { document } = parseHTML(html);
-  return [...document.querySelectorAll('.ai-pb-flight-item')].map(item => {
+  return [...document.querySelectorAll('.ai-pb-flight-item')].filter(item => !hiddenInSavedHtml(item)).map(item => {
     const value = selector => item.querySelector(selector)?.textContent?.trim() || '';
     const readPrice = text => /^[₹\s]*\d[\d,\s]*$/.test(text)
       ? Number(text.replace(/[^0-9]/g, '')) : null;
     const cabinCards = [...item.querySelectorAll('[aria-label^="SELECT_CABIN"]')];
     const selectable = cabinCards.filter(node => node.getAttribute('role') === 'button' &&
-      node.getAttribute('aria-disabled') !== 'true').map(node => ({
-        cabin: node.getAttribute('aria-label').replace(/^SELECT_CABIN\s+/, '').trim().toLowerCase(),
-        currency: node.querySelector('.ai-pb-actual-price-currency-code')?.textContent?.trim() || '',
-        displayedTotal: readPrice(node.querySelector('.ai-pb-actual-price')?.textContent?.trim() || '')
-      }));
-    const validCabins = Object.values(cabinNames);
+      node.getAttribute('aria-disabled') !== 'true' && !hiddenInSavedHtml(node)).map(node => {
+        const columnCabin = node.getAttribute('aria-label').replace(/^SELECT_CABIN\s+/, '').trim().toLowerCase();
+        const mixed = Object.values(cabinNames).includes(columnCabin) &&
+          [...node.querySelectorAll('.ai-pb-payment-and-class-info')].some(label =>
+            !hiddenInSavedHtml(label) && /^mixed classes$/i.test(label.textContent.trim()));
+        return {
+          cabin: mixed ? 'mixed' : columnCabin,
+          currency: node.querySelector('.ai-pb-actual-price-currency-code')?.textContent?.trim() || '',
+          displayedTotal: readPrice(node.querySelector('.ai-pb-actual-price')?.textContent?.trim() || '')
+        };
+      });
+    const validCabins = [...Object.values(cabinNames), 'mixed'];
     const lowest = selectable.length && selectable.every(card => validCabins.includes(card.cabin) &&
       card.currency === 'INR' && card.displayedTotal !== null && card.displayedTotal > 0)
       ? selectable.reduce((left, right) => right.displayedTotal < left.displayedTotal ? right : left) : null;
